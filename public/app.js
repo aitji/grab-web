@@ -126,6 +126,29 @@
         return all.find((f) => want && f.c.startsWith(want)) || all[0] || null
     }
     const KBPS = { best: 245, good: 190, medium: 130, small: 65 }
+    const GUESS_V = {
+        4320: 20000,
+        2160: 12000,
+        1440: 6500,
+        1080: 3000,
+        720: 1500,
+        480: 700,
+        360: 400,
+        240: 250,
+        144: 120,
+    }
+    const guessV = (h) => {
+        const k = Object.keys(GUESS_V)
+            .map(Number)
+            .sort((a, b) => a - b)
+        return GUESS_V[k.find((x) => h <= x) || 4320]
+    }
+    function sizeFor(f, span, dur, isVideo) {
+        if (f && f.s) return { n: f.s * (span / dur), guess: false }
+        if (f && f.b) return { n: f.b * 125 * span, guess: true }
+        const kbps = isVideo ? guessV(f ? f.h : 720) : 128
+        return { n: kbps * 125 * span, guess: true }
+    }
     function estimate() {
         if (
             !info ||
@@ -142,33 +165,36 @@
             1,
             Math.min(to || dur, dur) - Math.min(from, dur - 1),
         )
-        const k = span / dur
         const parts = []
+        let guess = false
+        const add = (r) => {
+            parts.push(r.n)
+            if (r.guess) guess = true
+        }
         if (mode === 'audio') {
             const f = val('afmt'),
                 a = pickAudio()
-            let n
-            if (f === 'wav') n = span * 176400
-            else if (f === 'flac') n = span * 118750
+            if (f === 'wav') add({ n: span * 176400, guess: false })
+            else if (f === 'flac') add({ n: span * 118750, guess: false })
             else if (
                 a &&
                 a.s &&
                 ((f === 'm4a' && a.c.startsWith('mp4a')) ||
                     (f === 'opus' && a.c === 'opus'))
             )
-                n = a.s * k
-            else n = span * (KBPS[val('aq')] || 245) * 125
-            parts.push(n)
+                add({ n: a.s * (span / dur), guess: false })
+            else
+                add({
+                    n: span * (KBPS[val('aq')] || 245) * 125,
+                    guess: true,
+                })
         } else {
-            const v = pickVideo(),
-                a = pickAudio()
-            if (!v || !v.s) return null
-            parts.push(v.s * k)
-            if (mode === 'av' || mode === 'split') {
-                if (!a || !a.s) return null
-                parts.push(a.s * k)
-            }
+            const v = pickVideo()
+            add(sizeFor(v || { h: +val('res') || 1080 }, span, dur, true))
+            if (mode === 'av' || mode === 'split')
+                add(sizeFor(pickAudio(), span, dur, false))
         }
+        parts.guess = guess
         return parts
     }
     function updateEst() {
@@ -177,7 +203,7 @@
         if (!p) return
         const total = p.reduce((a, b) => a + b, 0)
         $('#est').replaceChildren(
-            'about ',
+            p.guess ? 'roughly ' : 'about ',
             h('b', null, bytes(total)),
             p.length > 1 && val('mode') === 'split'
                 ? ` (${bytes(p[0])} + ${bytes(p[1])})`

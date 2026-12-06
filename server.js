@@ -287,6 +287,7 @@ function shape(j, u) {
             v: codecOf(f.vcodec),
             a: codecOf(f.acodec),
             s: sizeOf(f),
+            b: f.tbr || f.vbr || f.abr || 0,
         }))
     const heights = [
         ...new Set(all.filter((f) => f.v && f.h).map((f) => f.h)),
@@ -297,12 +298,14 @@ function shape(j, u) {
             h: f.h,
             c: f.v,
             s: f.s,
+            b: f.b,
         }))
     const af = all
         .filter((f) => f.a && !f.v)
         .map((f) => ({
             c: f.a,
             s: f.s,
+            b: f.b,
         }))
     return {
         ...base,
