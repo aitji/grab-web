@@ -108,7 +108,10 @@
     const VRANK = { av01: 0, vp09: 1, hev1: 2, hvc1: 2, avc1: 3 }
     function pickVideo() {
         const lim = val('res') === 'best' || !val('res') ? 1e9 : +val('res')
-        let c = info.vf.filter((f) => f.h <= lim)
+        const fcap = +val('fps') || 0
+        let c = info.vf.filter(
+            (f) => f.h <= lim && (!fcap || !f.r || f.r <= fcap),
+        )
         if (flag('h264')) {
             const a = c.filter((f) => f.c.startsWith('avc1'))
             if (a.length) c = a
@@ -123,15 +126,16 @@
             .filter((f) => f.h === top)
             .sort(
                 (a, b) =>
+                    b.r - a.r ||
                     (VRANK[a.c.slice(0, 4)] ?? 9) -
-                        (VRANK[b.c.slice(0, 4)] ?? 9) || b.s - a.s,
+                        (VRANK[b.c.slice(0, 4)] ?? 9) ||
+                    b.s - a.s,
             )[0]
     }
 
     const ARANK = { opus: 0, vorbis: 1, mp4a: 2, aac: 2, mp3: 3 }
     const COPY_CODEC = { m4a: 'mp4a', aac: 'mp4a', opus: 'opus' }
-    const COPY_CAP = { best: 0, good: 160, medium: 100, small: 60 }
-    const ABR_CAP = { best: 0, std: 140, low: 80 }
+    const BR_KBPS = { std: 128, low: 64 }
     const LOSSY_KBPS = { best: 256, good: 192, medium: 128, small: 64 }
     const kbpsOf = (fmt, aq) =>
         fmt === 'mp3' && aq === 'best' ? 320 : LOSSY_KBPS[aq] || 256
@@ -217,11 +221,15 @@
                 k = kbpsOf(fmt, aq),
                 copy = COPY_CODEC[fmt]
             if (copy) {
-                const { f, missed } = pickAudio(copy, COPY_CAP[aq])
+                const { f } = pickAudio(copy, 0)
+                const t = aq === 'best' ? 0 : LOSSY_KBPS[aq]
                 if (f && f.c.startsWith(copy)) {
-                    addStream(f, false, aLabel(f) + ', no re-encode')
-                    if (missed)
-                        notes.push('no lower bitrate stream on this video')
+                    if (t && f.b > t * 1.1)
+                        add(span * t * 125, false, `${aLabel(f)} → ${t}k`)
+                    else {
+                        addStream(f, false, aLabel(f) + ', kept as is')
+                        if (t) notes.push(`already under ${t}k`)
+                    }
                 } else add(span * k * 125, true, `re-encoded at ${k}k`)
             } else if (fmt === 'best') {
                 const { f } = pickAudio('', 0)
@@ -240,7 +248,7 @@
             }
         } else {
             const v = pickVideo()
-            if (v) addStream(v, true, `${v.h}p ${v.c}`)
+            if (v) addStream(v, true, `${v.h}p${v.r > 30 ? v.r : ''} ${v.c}`)
             else
                 addStream(
                     { h: +val('res') || 1080 },
@@ -252,11 +260,14 @@
                     val('container') === 'webm' ? 'opus' : val('track')
                 const want = { m4a: 'mp4a', opus: 'opus' }[track] || ''
                 const abr = val('abr')
-                const { f, missed } = pickAudio(want, ABR_CAP[abr])
-                if (f) addStream(f, false, aLabel(f))
-                else add(span * 128 * 125, true, 'audio (size unknown)')
-                if (missed && abr !== 'best')
-                    notes.push('no lower bitrate audio on this video')
+                const { f } = pickAudio(want, 0)
+                const t = BR_KBPS[abr] || 0
+                if (f && t && f.b > t * 1.1)
+                    add(span * t * 125, false, `${aLabel(f)} → ${t}k`)
+                else if (f) {
+                    addStream(f, false, aLabel(f))
+                    if (t) notes.push(`audio already under ${t}k`)
+                } else add(span * 128 * 125, true, 'audio (size unknown)')
             }
         }
         if (flag('sponsor'))
@@ -394,19 +405,21 @@
         const copy = COPY_CODEC[val('afmt')],
             fmt = val('afmt')
         $$('input[name="aq"]').forEach((i) => {
-            i.nextElementSibling.textContent = copy
-                ? i.value
-                : `${i.value} · ${kbpsOf(fmt, i.value)}k`
+            i.nextElementSibling.textContent =
+                copy && i.value === 'best'
+                    ? i.value
+                    : `${i.value} · ${kbpsOf(fmt, i.value)}k`
         })
         $('#aq-hint').hidden = !copy
         if (copy)
             $('#aq-hint').textContent =
-                `${fmt} is copied from the original stream, no re-encode. quality picks the closest stream the site offers.`
+                `${fmt} keeps the original audio untouched on best. a lower pick re-encodes it down to that bitrate (never above the original).`
         saveOpts()
         updateEst()
         updateName()
     }
     const OPT_RADIOS = [
+        'fps',
         'space',
         'mode',
         'container',
@@ -1059,6 +1072,7 @@
             res: val('res') || 'best',
             container: val('container'),
             h264: flag('h264'),
+            fps: +val('fps') || 0,
             afmt: val('afmt'),
             aq: val('aq'),
             track: val('track'),

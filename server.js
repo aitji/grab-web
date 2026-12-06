@@ -377,6 +377,7 @@ function shape(j, u) {
         .filter((f) => f.ext !== 'mhtml')
         .map((f) => ({
             h: f.height || 0,
+            r: f.fps || 0,
             v: codecOf(f.vcodec),
             a: codecOf(f.acodec),
             s: sizeOf(f),
@@ -392,6 +393,7 @@ function shape(j, u) {
         .filter((f) => f.v && !f.a && f.h)
         .map((f) => ({
             h: f.h,
+            r: f.r,
             c: f.v,
             s: f.s,
             b: f.b,
@@ -454,6 +456,7 @@ function parseOpts(b) {
         res: RES.includes(+b.res) ? +b.res : 0,
         container: pick(b.container, ['mp4', 'mkv', 'webm'], 'mp4'),
         h264: !!b.h264,
+        fps: [60, 30, 24].includes(+b.fps) ? +b.fps : 0,
         afmt:
             {
                 ogg: 'vorbis',
@@ -508,13 +511,10 @@ const LOSSY_KBPS = { best: 256, good: 192, medium: 128, small: 64 }
 const kbpsOf = (o) =>
     o.afmt === 'mp3' && o.aq === 'best' ? 320 : LOSSY_KBPS[o.aq] || 256
 const COPY_EXT = { m4a: '[ext=m4a]', aac: '[ext=m4a]', opus: '[acodec=opus]' }
-const COPY_CAP = { best: 0, good: 160, medium: 100, small: 60 }
 const TRACK_EXT = { m4a: '[ext=m4a]', opus: '[acodec=opus]', any: '' }
-const ABR_CAP = { best: 0, std: 140, low: 80 }
-function audioSel(o, c = '', cap = 0) {
+function audioSel(o, c = '') {
     const l = o.alang ? `[language^=${o.alang}]` : ''
-    const r = cap ? `[abr<=${cap}]` : ''
-    const chain = [`ba${c}${l}${r}`, `ba${l}${r}`, `ba${c}${l}`, `ba${l}`, 'ba']
+    const chain = [`ba${c}${l}`, `ba${l}`, `ba${c}`, 'ba']
     const u = [...new Set(chain)]
     return u.length > 1 ? `(${u.join('/')})` : u[0]
 }
@@ -575,14 +575,16 @@ function buildRuns(j) {
     const end = j.infoFile ? [] : ['--', j.url]
     const thumb = ['--embed-thumbnail', '--convert-thumbnails', 'jpg']
 
-    const v = o.res ? `bestvideo[height<=${o.res}]` : 'bestvideo'
+    const v =
+        (o.res ? `bestvideo[height<=${o.res}]` : 'bestvideo') +
+        (o.fps ? `[fps<=${o.fps}]` : '')
     const vcs = o.h264
         ? [`${v}[vcodec^=avc1]`]
         : o.container === 'webm'
           ? [`${v}[vcodec^=vp09]`, `${v}[vcodec^=av01]`]
           : [v]
     const vc = vcs.length > 1 ? `(${vcs.join('/')})` : vcs[0]
-    const ba = audioSel(o, TRACK_EXT[o.track], ABR_CAP[o.abr])
+    const ba = audioSel(o, TRACK_EXT[o.track])
     const cap = o.res ? `b[height<=${o.res}]` : 'b'
     const vOnlyFmt = `${vcs.join('/')}/${v}/bv*/${cap}`
     const merge = `${o.container}/mkv`
@@ -590,7 +592,7 @@ function buildRuns(j) {
     if (o.mode === 'audio') {
         const lossless = ['flac', 'wav', 'alac', 'best'].includes(o.afmt)
         const copy = COPY_EXT[o.afmt] || ''
-        const sel = audioSel(o, copy, copy ? COPY_CAP[o.aq] : 0)
+        const sel = audioSel(o, copy)
         return [
             {
                 streams: 1,
@@ -846,6 +848,107 @@ async function collect(dir) {
     return files
 }
 
+const LOWER_KBPS = { good: 192, medium: 128, small: 64 }
+const BR_KBPS = { std: 128, low: 64 }
+const targetKbps = (o) =>
+    o.mode === 'audio'
+        ? COPY_EXT[o.afmt]
+            ? LOWER_KBPS[o.aq] || 0
+            : 0
+        : o.mode === 'video'
+          ? 0
+          : BR_KBPS[o.abr] || 0
+const ENC = {
+    aac: 'aac',
+    opus: 'libopus',
+    vorbis: 'libvorbis',
+    mp3: 'libmp3lame',
+}
+
+function probeAudio(file) {
+    return new Promise((ok) => {
+        const p = spawn(
+            'ffprobe',
+            [
+                '-v',
+                'error',
+                '-select_streams',
+                'a:0',
+                '-show_entries',
+                'stream=codec_name,bit_rate',
+                '-of',
+                'json',
+                file,
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'] },
+        )
+        let out = ''
+        p.stdout.on('data', (d) => (out += d))
+        p.on('error', () => ok(null))
+        p.on('close', () => {
+            try {
+                const s = JSON.parse(out).streams[0]
+                ok({ codec: s.codec_name, kbps: (+s.bit_rate || 0) / 1000 })
+            } catch {
+                ok(null)
+            }
+        })
+    })
+}
+function ffmpeg(j, args) {
+    return new Promise((ok) => {
+        const p = spawn('ffmpeg', args, { stdio: 'ignore' })
+        j.proc = p
+        p.on('error', () => {
+            j.proc = null
+            ok(1)
+        })
+        p.on('close', (code) => {
+            j.proc = null
+            ok(code)
+        })
+    })
+}
+async function recode(j) {
+    const k = targetKbps(j.o)
+    if (!k) return
+    j.phase = 'post'
+    j.stage = 'lowering audio bitrate'
+    j.speed = j.eta = null
+    for (const f of j.files) {
+        if (j.cancelled) return
+        if (j.o.mode === 'split' && /_video\.[^.]+$/.test(f.name)) continue
+        const src = path.join(j.dir, f.name)
+        const a = await probeAudio(src)
+        if (!a || !ENC[a.codec] || (a.kbps && a.kbps <= k * 1.1)) continue
+        const tmp = path.join(j.dir, '.rc' + path.extname(f.name))
+        const code = await ffmpeg(j, [
+            '-y',
+            '-v',
+            'error',
+            '-i',
+            src,
+            '-map',
+            '0',
+            '-c',
+            'copy',
+            '-c:a',
+            ENC[a.codec],
+            '-b:a',
+            k + 'k',
+            '-map_metadata',
+            '0',
+            tmp,
+        ])
+        const st =
+            code === 0 ? await fs.promises.stat(tmp).catch(() => null) : null
+        if (st && st.size > 0) {
+            await fs.promises.rename(tmp, src).catch(() => {})
+            f.size = st.size
+        } else fs.rm(tmp, { force: true }, () => {})
+    }
+}
+
 async function restyle(j) {
     const { lower, space } = j.o
     if (!lower && !space) return
@@ -919,6 +1022,8 @@ async function start(j) {
         j.files = await collect(j.dir)
         if (!j.files.length)
             throw new Error('finished but no file was produced')
+        await recode(j)
+        if (j.cancelled) return
         await restyle(j)
         j.pct = 100
         j.phase = 'done'
