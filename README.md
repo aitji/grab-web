@@ -7,6 +7,7 @@ tiny web ui for yt-dlp, built for locally host on termux
   - [requirements + build (termux)](#requirements--build-termux)
   - [run](#run)
   - [update](#update)
+  - [see also](#see-also)
 
 ## get the code
 ```shell
