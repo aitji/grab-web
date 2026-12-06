@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="theme-color" content="#0c0a0b" />
+        <title>grab</title>
+        <link
+            rel="icon"
+            href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230c0a0b'/%3E%3Cpath d='M16 7v13m0 0l-5-5m5 5l5-5M9 25h14' stroke='%23e0607e' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+        />
+        <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+        <link
+            rel="stylesheet"
+            href="https://cdn.jsdelivr.net/gh/aitji/aBit@bundle/dye/minimal.css"
+        />
+        <link rel="stylesheet" href="/style.css" />
+    </head>
+    <body>
+        <main class="container">
+            <header class="head">
+                <p class="section-label">aitji / local</p>
+                <h1>grab<span class="accent">.</span></h1>
+                <p class="muted">
+                    paste a link, pick what you want, take the file. the server
+                    forgets it right after
+                </p>
+            </header>
+
+            <section class="card panel" id="panel">
+                <label class="field-label" for="url">link</label>
+                <div class="row">
+                    <input
+                        id="url"
+                        type="url"
+                        inputmode="url"
+                        placeholder="https://youtu.be/..."
+                        autocomplete="off"
+                        autocapitalize="off"
+                        spellcheck="false"
+                    />
+                    <button class="btn" id="check" type="button">check</button>
+                </div>
+                <div id="preview" class="preview" hidden></div>
+                <p id="msg" class="msg" hidden></p>
+
+                <div class="field">
+                    <span class="field-label">what</span>
+                    <div class="chips">
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="mode"
+                                value="av"
+                                checked
+                            /><span>video & audio</span></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="mode"
+                                value="audio"
+                            /><span>audio only</span></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="mode"
+                                value="video"
+                            /><span>video only</span></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="mode"
+                                value="split"
+                            /><span>separate files</span></label
+                        >
+                    </div>
+                </div>
+
+                <div class="field" data-for="av video split">
+                    <span class="field-label">resolution</span>
+                    <div class="chips" id="res-chips"></div>
+                </div>
+
+                <div class="field" data-for="av video split">
+                    <span class="field-label">container</span>
+                    <div class="chips">
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="container"
+                                value="mp4"
+                                checked
+                            /><span>mp4</span></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="container"
+                                value="mkv"
+                            /><span>mkv</span></label
+                        >
+                    </div>
+                    <label class="check"
+                        ><input type="checkbox" name="h264" /><span
+                            >h.264 only
+                            <i class="faint"
+                                >(plays on everything, may cap at 1080p)</i
+                            ></span
+                        ></label
+                    >
+                </div>
+
+                <div class="field" data-for="audio">
+                    <span class="field-label">audio format</span>
+                    <div class="chips">
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="afmt"
+                                value="mp3"
+                                checked
+                            /><span>mp3</span></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="afmt" value="m4a" /><span
+                                >m4a</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="afmt"
+                                value="opus"
+                            /><span>opus</span></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="afmt"
+                                value="flac"
+                            /><span>flac</span></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="afmt" value="wav" /><span
+                                >wav</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="afmt" value="ogg" /><span
+                                >ogg</span
+                            ></label
+                        >
+                    </div>
+                </div>
+
+                <div class="field" id="aq-wrap" data-for="audio">
+                    <span class="field-label">audio quality</span>
+                    <div class="chips">
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="aq"
+                                value="best"
+                                checked
+                            /><span>best</span></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="aq" value="good" /><span
+                                >good</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="aq"
+                                value="medium"
+                            /><span>medium</span></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="aq" value="small" /><span
+                                >small</span
+                            ></label
+                        >
+                    </div>
+                </div>
+
+                <div class="field" data-for="av split">
+                    <span class="field-label">audio track</span>
+                    <div class="chips">
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="track"
+                                value="m4a"
+                                checked
+                            /><span>m4a / aac</span></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="track"
+                                value="opus"
+                            /><span>opus</span></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="track"
+                                value="any"
+                            /><span>whatever's best</span></label
+                        >
+                    </div>
+                </div>
+
+                <div class="field" id="pl-wrap" hidden>
+                    <label class="check"
+                        ><input
+                            type="checkbox"
+                            name="playlist"
+                            id="playlist"
+                        /><span id="pl-text"
+                            >grab the whole playlist</span
+                        ></label
+                    >
+                </div>
+
+                <details class="more">
+                    <summary class="mono">more options</summary>
+                    <div class="more-body">
+                        <div class="field">
+                            <label class="field-label" for="name"
+                                >filename
+                                <i class="faint"
+                                    >(blank = video title)</i
+                                ></label
+                            >
+                            <input
+                                id="name"
+                                name="name"
+                                type="text"
+                                placeholder="no extension"
+                                autocomplete="off"
+                                maxlength="150"
+                            />
+                        </div>
+                        <div class="field">
+                            <span class="field-label"
+                                >trim
+                                <i class="faint"
+                                    >(1:30 or 90, blank = whole thing)</i
+                                ></span
+                            >
+                            <div class="row">
+                                <input
+                                    name="from"
+                                    type="text"
+                                    inputmode="decimal"
+                                    placeholder="from"
+                                    autocomplete="off"
+                                    maxlength="12"
+                                />
+                                <input
+                                    name="to"
+                                    type="text"
+                                    inputmode="decimal"
+                                    placeholder="to"
+                                    autocomplete="off"
+                                    maxlength="12"
+                                />
+                            </div>
+                        </div>
+                        <label class="check"
+                            ><input type="checkbox" name="meta" checked /><span
+                                >write tags / chapters</span
+                            ></label
+                        >
+                        <label class="check"
+                            ><input type="checkbox" name="thumb" /><span
+                                >embed cover art</span
+                            ></label
+                        >
+                        <label class="check"
+                            ><input type="checkbox" name="sponsor" /><span
+                                >cut segments
+                                <i class="faint">(sponsorblock)</i></span
+                            ></label
+                        >
+                        <div class="field" id="sb-wrap" hidden>
+                            <div class="chips">
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="sponsor"
+                                        checked
+                                    /><span>sponsor</span></label
+                                >
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="selfpromo"
+                                        checked
+                                    /><span>self promo</span></label
+                                >
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="interaction"
+                                        checked
+                                    /><span>like / subscribe</span></label
+                                >
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="intro"
+                                    /><span>intro</span></label
+                                >
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="outro"
+                                    /><span>outro</span></label
+                                >
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="preview"
+                                    /><span>recap / preview</span></label
+                                >
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="filler"
+                                    /><span>filler</span></label
+                                >
+                                <label class="chip"
+                                    ><input
+                                        type="checkbox"
+                                        name="sb"
+                                        value="music_offtopic"
+                                    /><span>non-music part</span></label
+                                >
+                            </div>
+                            <p class="hint">
+                                only works on videos the sponsorblock community
+                                already tagged. the file gets re-cut, so it
+                                takes longer.
+                            </p>
+                        </div>
+                        <div class="field" data-for="av">
+                            <label class="check"
+                                ><input type="checkbox" name="subs" /><span
+                                    >embed subtitles</span
+                                ></label
+                            >
+                            <input
+                                name="langs"
+                                type="text"
+                                value="en"
+                                placeholder="en,th"
+                                autocomplete="off"
+                                maxlength="40"
+                            />
+                        </div>
+                    </div>
+                </details>
+
+                <p id="est" class="est mono" hidden></p>
+
+                <button class="btn btn-accent go" id="go" type="button">
+                    grab it
+                </button>
+            </section>
+
+            <section class="section" id="queue-wrap" hidden>
+                <p class="section-label">queue</p>
+                <div id="queue"></div>
+            </section>
+
+            <footer class="foot mono faint" id="foot"></footer>
+        </main>
+        <script src="/app.js"></script>
+    </body>
+</html>

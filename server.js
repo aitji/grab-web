@@ -1,0 +1,1131 @@
+'use strict'
+
+const http = require('http'),
+    fs = require('fs'),
+    path = require('path'),
+    os = require('os'),
+    net = require('net'),
+    crypto = require('crypto')
+const { spawn, spawnSync } = require('child_process')
+const env = process.env
+
+const CFG = {
+    port: +env.PORT || 8787,
+    host: env.HOST || '0.0.0.0',
+    work: env.WORK_DIR || path.join(os.tmpdir(), 'grabpy'),
+    ytdlp: env.YTDLP || 'yt-dlp',
+    cookies: env.COOKIES_FILE || path.join(os.homedir(), 'cookies.txt'),
+    client: env.PLAYER_CLIENT || 'web_embedded',
+    token: env.TOKEN || '',
+    anySite: env.ANY_SITE || '1' === '1',
+    anyIp: env.ALLOW_ANY_IP || '1' === '1',
+    concurrent: +env.MAX_CONCURRENT || 2,
+    maxLive: +env.MAX_JOBS || 25,
+    maxPlaylist: +env.MAX_PLAYLIST || 50,
+    ttl: (+env.TTL_MIN || 15) * 60e3,
+    grace: (+env.GRACE_SEC || 90) * 1e3,
+    jobTimeout: (+env.JOB_TIMEOUT_MIN || 90) * 60e3,
+}
+
+const say = (...a) => console.log(' ', ...a)
+const warn = (...a) => console.log('  [!]', ...a)
+
+const has = (cmd, args = ['-version']) => {
+    const r = spawnSync(cmd, args, { encoding: 'utf8' })
+    return r.error ? null : (r.stdout || r.stderr || '').split('\n')[0].trim()
+}
+const YTDLP_V = has(CFG.ytdlp, ['--version'])
+const FFMPEG_V = has('ffmpeg')
+const HAS_ZIP = !!has('zip', ['-v'])
+{
+    const missing = []
+    if (!YTDLP_V) missing.push('yt-dlp')
+    if (!FFMPEG_V) missing.push('ffmpeg')
+    if (missing.length) {
+        warn('Missing: ' + missing.join(' '))
+        say('Termux : pkg install ' + missing.join(' '))
+        say('Debian : sudo apt install ffmpeg && pipx install yt-dlp')
+        process.exit(1)
+    }
+}
+
+fs.rmSync(CFG.work, { recursive: true, force: true })
+fs.mkdirSync(CFG.work, { recursive: true, mode: 0o700 })
+
+const MIME = {
+    '.html': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.json': 'application/json',
+    '.mp4': 'video/mp4',
+    '.mkv': 'video/x-matroska',
+    '.webm': 'video/webm',
+    '.m4a': 'audio/mp4',
+    '.mp3': 'audio/mpeg',
+    '.opus': 'audio/ogg',
+    '.ogg': 'audio/ogg',
+    '.flac': 'audio/flac',
+    '.wav': 'audio/wav',
+    '.zip': 'application/zip',
+}
+
+const send = (
+    res,
+    code,
+    body,
+    type = 'text/plain; charset=utf-8',
+    extra = {},
+) => {
+    res.writeHead(code, {
+        'Content-Type': type,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        ...extra,
+    })
+    res.end(body)
+}
+const json = (res, code, obj) =>
+    send(res, code, JSON.stringify(obj), 'application/json')
+const readBody = (req, limit = 16 * 1024) =>
+    new Promise((ok, no) => {
+        let s = ''
+        req.on('data', (d) => {
+            s += d
+            if (s.length > limit) {
+                no(new Error('body too large'))
+                req.destroy()
+            }
+        })
+        req.on('end', () => {
+            try {
+                ok(s ? JSON.parse(s) : {})
+            } catch {
+                no(new Error('bad json'))
+            }
+        })
+        req.on('error', no)
+    })
+
+const safeEq = (a, b) => {
+    const A = Buffer.from(String(a)),
+        B = Buffer.from(String(b))
+    return A.length === B.length && crypto.timingSafeEqual(A, B)
+}
+
+function privateIp(raw) {
+    const ip = String(raw || '')
+        .replace(/^::ffff:/i, '')
+        .split('%')[0]
+        .toLowerCase()
+    if (ip === '::1') return true
+    if (net.isIPv4(ip)) {
+        const [a, b] = ip.split('.').map(Number)
+        return (
+            a === 127 ||
+            a === 10 ||
+            (a === 172 && b >= 16 && b <= 31) ||
+            (a === 192 && b === 168) ||
+            (a === 100 && b >= 64 && b <= 127) ||
+            (a === 169 && b === 254)
+        )
+    }
+    return ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')
+}
+
+const YT_HOST = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i
+function parseUrl(raw) {
+    let s = String(raw || '').trim()
+    if (!s || s.length > 2000) return null
+    if (!/^[a-z]+:\/\//i.test(s)) s = 'https://' + s
+
+    let u
+    try {
+        u = new URL(s)
+    } catch {
+        return null
+    }
+
+    if (!/^https?:$/.test(u.protocol)) return null
+    if (!CFG.anySite && !YT_HOST.test(u.hostname)) return null
+    const hasList = u.searchParams.has('list')
+    const hasVideo =
+        u.searchParams.has('v') ||
+        (/(^|\.)youtu\.be$/i.test(u.hostname) && u.pathname.length > 1) ||
+        /^\/(shorts|live|embed)\//.test(u.pathname)
+    return {
+        href: u.href,
+        hasList,
+        listOnly: hasList && !hasVideo,
+    }
+}
+
+const lastError = (text) => {
+    const l = String(text || '')
+        .split('\n')
+        .map((x) => x.trim())
+        .filter((x) => /^ERROR:/i.test(x))
+        .pop()
+    return l
+        ? l.replace(/^ERROR:\s*(\[[^\]]+\]\s*[\w-]*:?\s*)?/i, '').slice(0, 300)
+        : ''
+}
+
+function baseArgs(dir) {
+    const a = []
+    if (fs.existsSync(CFG.cookies)) {
+        const t = path.join(dir, '.cookies.txt')
+        try {
+            fs.copyFileSync(CFG.cookies, t)
+            a.push('--cookies', t)
+        } catch {}
+    }
+    a.push(
+        '--extractor-args',
+        `youtube:player_client=${CFG.client}`,
+        '--no-colors',
+    )
+    return a
+}
+
+function info(u, playlist) {
+    return new Promise((ok, no) => {
+        const dir = fs.mkdtempSync(path.join(CFG.work, 'i-'))
+        const args = [
+            ...baseArgs(dir),
+            '--no-warnings',
+            '-J',
+            ...(playlist
+                ? ['--flat-playlist', '--yes-playlist']
+                : ['--no-playlist']),
+            '--',
+            u.href,
+        ]
+        const p = spawn(CFG.ytdlp, args, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        let out = '',
+            err = ''
+        const t = setTimeout(() => p.kill('SIGKILL'), 60e3)
+        p.stdout.on('data', (d) => {
+            out += d
+            if (out.length > 40e6) p.kill('SIGKILL')
+        })
+        p.stderr.on('data', (d) => {
+            err += d
+        })
+        p.on('error', (e) => {
+            clearTimeout(t)
+            no(e)
+        })
+        p.on('close', (code) => {
+            clearTimeout(t)
+            fs.rm(
+                dir,
+                {
+                    recursive: true,
+                    force: true,
+                },
+                () => {},
+            )
+            if (code !== 0)
+                return no(
+                    new Error(lastError(err) || 'could not read that link'),
+                )
+            try {
+                ok(shape(JSON.parse(out), u))
+            } catch {
+                no(new Error('unexpected yt-dlp output'))
+            }
+        })
+    })
+}
+const infoCache = new Map()
+async function cachedInfo(u, playlist) {
+    const key = u.href + '|' + (playlist ? 1 : 0)
+    const hit = infoCache.get(key)
+    if (hit && Date.now() - hit.t < 600e3) return hit.v
+    const v = await info(u, playlist)
+    infoCache.set(key, { t: Date.now(), v })
+    if (infoCache.size > 60) infoCache.delete(infoCache.keys().next().value)
+    return v
+}
+const thumbOf = (e) =>
+    (e &&
+        (e.thumbnail ||
+            (e.thumbnails &&
+                e.thumbnails.length &&
+                e.thumbnails[e.thumbnails.length - 1].url))) ||
+    null
+const codecOf = (c) => (c && c !== 'none' ? String(c).split('.')[0] : '')
+function shape(j, u) {
+    const base = {
+        hasList: u.hasList,
+        listOnly: u.listOnly,
+    }
+    if (j._type === 'playlist') {
+        const e = (j.entries || []).filter(Boolean)
+        return {
+            ...base,
+            kind: 'playlist',
+            title: j.title,
+            uploader: j.uploader || j.channel || null,
+            count: e.length,
+            max: CFG.maxPlaylist,
+            thumbnail: thumbOf(e[0]),
+        }
+    }
+    const dur = j.duration || 0
+    const sizeOf = (f) =>
+        f.filesize ||
+        f.filesize_approx ||
+        (f.tbr && dur ? Math.round(f.tbr * 125 * dur) : 0)
+    const all = (j.formats || [])
+        .filter((f) => f.ext !== 'mhtml')
+        .map((f) => ({
+            h: f.height || 0,
+            v: codecOf(f.vcodec),
+            a: codecOf(f.acodec),
+            s: sizeOf(f),
+        }))
+    const heights = [
+        ...new Set(all.filter((f) => f.v && f.h).map((f) => f.h)),
+    ].sort((a, b) => b - a)
+    const vf = all
+        .filter((f) => f.v && !f.a && f.h)
+        .map((f) => ({
+            h: f.h,
+            c: f.v,
+            s: f.s,
+        }))
+    const af = all
+        .filter((f) => f.a && !f.v)
+        .map((f) => ({
+            c: f.a,
+            s: f.s,
+        }))
+    return {
+        ...base,
+        kind: 'video',
+        title: j.title,
+        uploader: j.uploader || j.channel || null,
+        duration: j.duration || null,
+        thumbnail: j.thumbnail || null,
+        heights,
+        vf,
+        af,
+        live: !!j.is_live,
+    }
+}
+
+const jobs = new Map()
+let running = 0
+const SB = [
+    'sponsor',
+    'selfpromo',
+    'interaction',
+    'intro',
+    'outro',
+    'preview',
+    'filler',
+    'music_offtopic',
+]
+const RES = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144]
+const cleanName = (s) =>
+    String(s || '')
+        .replace(/[\x00-\x1f\x7f/\\:*?"<>|]/g, '_')
+        .replace(/^\.+/, '')
+        .trim()
+        .slice(0, 150)
+        .replace(/%/g, '%%')
+const cleanTime = (s) =>
+    /^\d{1,2}(:\d{1,2}){0,2}(\.\d+)?$/.test(String(s || '').trim())
+        ? String(s).trim()
+        : ''
+
+function parseOpts(b) {
+    const pick = (v, list, d) => (list.includes(v) ? v : d)
+    const o = {
+        mode: pick(b.mode, ['av', 'audio', 'video', 'split'], 'av'),
+        res: RES.includes(+b.res) ? +b.res : 0,
+        container: pick(b.container, ['mp4', 'mkv'], 'mp4'),
+        h264: !!b.h264,
+        afmt: pick(b.afmt, ['mp3', 'm4a', 'opus', 'flac', 'wav', 'ogg'], 'mp3'),
+        aq:
+            {
+                best: '0',
+                good: '2',
+                medium: '5',
+                small: '9',
+            }[b.aq] || '0',
+        track: pick(b.track, ['m4a', 'opus', 'any'], 'm4a'),
+        name: cleanName(b.name),
+        playlist: !!b.playlist,
+        thumb: !!b.thumb,
+        meta: b.meta !== false,
+        subs: !!b.subs,
+        langs: /^[A-Za-z0-9_.*,-]{1,40}$/.test(b.langs || '') ? b.langs : 'en',
+        sb: [
+            ...new Set(
+                Array.isArray(b.sb) ? b.sb.filter((x) => SB.includes(x)) : [],
+            ),
+        ],
+        from: cleanTime(b.from),
+        to: cleanTime(b.to),
+    }
+    return o
+}
+
+const DL_T =
+    'download:@@D|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.playlist_index)s|%(info.n_entries)s'
+const PP_T = 'postprocess:@@P|%(progress.postprocessor)s|%(progress.status)s'
+
+function buildRuns(j) {
+    const o = j.o,
+        dir = j.dir.replace(/%/g, '%%'),
+        pl = j.playlist
+    const common = [
+        ...baseArgs(j.dir),
+        '--newline',
+        '--no-mtime',
+        '--concurrent-fragments',
+        '10',
+        '--trim-filenames',
+        '160',
+        pl ? '--yes-playlist' : '--no-playlist',
+        ...(pl
+            ? ['--playlist-end', String(CFG.maxPlaylist), '--ignore-errors']
+            : []),
+        '--progress-template',
+        DL_T,
+        '--progress-template',
+        PP_T,
+    ]
+    const ex = []
+    if (o.meta) ex.push('--embed-metadata')
+    if (o.sb.length) ex.push('--sponsorblock-remove', o.sb.join(','))
+    if ((o.from || o.to) && !pl)
+        ex.push('--download-sections', `*${o.from || '0'}-${o.to || 'inf'}`)
+    const nameBase = pl
+        ? '%(playlist_index)03d - %(title)s'
+        : o.name || '%(title)s'
+    const out = (suffix) => ['-o', `${dir}/${nameBase}${suffix}.%(ext)s`]
+    const end = ['--', j.url]
+    const thumb = ['--embed-thumbnail', '--convert-thumbnails', 'jpg']
+
+    const v = o.res ? `bestvideo[height<=${o.res}]` : 'bestvideo'
+    const vc = o.h264 ? `${v}[vcodec^=avc1]` : v
+    const ba =
+        o.track === 'm4a'
+            ? 'ba[ext=m4a]'
+            : o.track === 'opus'
+              ? 'ba[acodec=opus]'
+              : 'ba'
+    const cap = o.res ? `b[height<=${o.res}]` : 'b'
+    const vOnlyFmt = `${vc}/${v}/bv*/${cap}`
+
+    if (o.mode === 'audio') {
+        const lossless = o.afmt === 'flac' || o.afmt === 'wav'
+        return [
+            {
+                streams: 1,
+                args: [
+                    ...common,
+                    ...ex,
+                    '-f',
+                    'ba/b',
+                    '-x',
+                    '--audio-format',
+                    o.afmt,
+                    ...(lossless ? [] : ['--audio-quality', o.aq]),
+                    ...(o.thumb && o.afmt !== 'wav' ? thumb : []),
+                    ...out(''),
+                    ...end,
+                ],
+            },
+        ]
+    }
+    if (o.mode === 'av') {
+        return [
+            {
+                streams: 2,
+                args: [
+                    ...common,
+                    ...ex,
+                    '-f',
+                    `${vc}+${ba}/${v}+${ba}/${v}+ba/bv*+ba/${cap}`,
+                    '--merge-output-format',
+                    o.container,
+                    ...(o.subs
+                        ? [
+                              '--write-subs',
+                              '--write-auto-subs',
+                              '--sub-langs',
+                              o.langs,
+                              '--embed-subs',
+                          ]
+                        : []),
+                    ...(o.thumb ? thumb : []),
+                    ...out(''),
+                    ...end,
+                ],
+            },
+        ]
+    }
+    if (o.mode === 'video') {
+        return [
+            {
+                streams: 1,
+                args: [
+                    ...common,
+                    ...ex,
+                    '-f',
+                    vOnlyFmt,
+                    '--remux-video',
+                    o.container,
+                    ...(o.thumb ? thumb : []),
+                    ...out(''),
+                    ...end,
+                ],
+            },
+        ]
+    }
+
+    return [
+        {
+            streams: 1,
+            args: [
+                ...common,
+                ...ex,
+                '-f',
+                vOnlyFmt,
+                '--remux-video',
+                o.container,
+                ...out('_video'),
+                ...end,
+            ],
+        },
+        {
+            streams: 1,
+            args: [
+                ...common,
+                ...ex,
+                '-f',
+                'ba/b',
+                '-x',
+                '--audio-format',
+                o.track === 'opus' ? 'opus' : 'm4a',
+                '--audio-quality',
+                '0',
+                ...out('_audio'),
+                ...end,
+            ],
+        },
+    ]
+}
+
+const PP_LABEL = {
+    Merger: 'merging',
+    ExtractAudio: 'converting audio',
+    VideoRemuxer: 'remuxing',
+    VideoConvertor: 'converting',
+    EmbedThumbnail: 'embedding cover',
+    Metadata: 'writing tags',
+    FFmpegMetadata: 'writing tags',
+    ModifyChapters: 'cutting sponsors',
+    SponsorBlock: 'looking up sponsors',
+    EmbedSubtitle: 'embedding subs',
+    FFmpegEmbedSubtitle: 'embedding subs',
+    MoveFiles: 'finishing',
+}
+const num = (v) => {
+    const x = Number(v)
+    return v !== 'NA' && v !== 'None' && v !== '' && isFinite(x) ? x : null
+}
+
+function onLine(j, run, line) {
+    if (line.startsWith('@@D|')) {
+        const [, st, dl, tot, est, spd, eta, idx, n] = line.split('|')
+        const item = num(idx) || 1
+        if (item !== j.item) {
+            j.item = item
+            j.stageN = 0
+        }
+        if (num(n)) j.n = num(n)
+        const total = num(tot) || num(est),
+            d = num(dl)
+        let frac = 0
+        if (st === 'finished') j.stageN++
+        else if (total && d != null) frac = Math.min(1, d / total)
+        const stream = Math.min(0.99, (j.stageN + frac) / run.streams)
+        const itemsN = j.n || 1
+        const overall = ((j.run + (item - 1 + stream) / itemsN) / j.runs) * 100
+        j.pct = Math.max(j.pct, Math.min(99, overall))
+        j.speed = st === 'finished' ? null : num(spd)
+        j.eta = st === 'finished' ? null : num(eta)
+        j.stage = 'downloading'
+    } else if (line.startsWith('@@P|')) {
+        const [, name, st] = line.split('|')
+        if (st === 'started') {
+            j.stage =
+                PP_LABEL[name] ||
+                String(name)
+                    .replace(/([a-z])([A-Z])/g, '$1 $2')
+                    .toLowerCase()
+            j.speed = j.eta = null
+        }
+    } else if (/^ERROR:/i.test(line)) {
+        j.errLine = lastError(line) || j.errLine
+    }
+    if (line && !line.startsWith('@@')) {
+        j.tail.push(line)
+        if (j.tail.length > 25) j.tail.shift()
+    }
+}
+
+function runOne(j, run) {
+    return new Promise((ok, no) => {
+        j.stageN = 0
+        j.item = 0
+        const p = spawn(CFG.ytdlp, run.args, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        j.proc = p
+        let buf = ''
+        const feed = (d) => {
+            buf += d
+            let i
+            while ((i = buf.search(/\r|\n/)) >= 0) {
+                const l = buf.slice(0, i).trim()
+                buf = buf.slice(i + 1)
+                if (l) onLine(j, run, l)
+            }
+        }
+        p.stdout.on('data', feed)
+        p.stderr.on('data', feed)
+        p.on('error', no)
+        p.on('close', (code) => {
+            j.proc = null
+            ok(code)
+        })
+    })
+}
+
+async function collect(dir) {
+    const names = (await fs.promises.readdir(dir))
+        .filter(
+            (n) => !n.startsWith('.') && !/\.(part|ytdl|temp|tmp)$/i.test(n),
+        )
+        .sort()
+    const files = []
+    for (const name of names) {
+        const st = await fs.promises
+            .stat(path.join(dir, name))
+            .catch(() => null)
+        if (st && st.isFile() && st.size > 0)
+            files.push({
+                name,
+                size: st.size,
+                done: false,
+            })
+    }
+    return files
+}
+
+const rmDir = (j) => fs.rm(j.dir, { recursive: true, force: true }, () => {})
+const end = (j, status) => {
+    j.status = status
+    j.endedAt = Date.now()
+}
+
+async function start(j) {
+    running++
+    j.status = 'running'
+    j.stage = 'starting'
+    j.startedAt = Date.now()
+    try {
+        const runs = buildRuns(j)
+        j.runs = runs.length
+        for (let r = 0; r < runs.length; r++) {
+            if (j.cancelled) return
+            j.run = r
+            const code = await runOne(j, runs[r])
+            if (j.cancelled) return
+            if (code !== 0) {
+                const files = await collect(j.dir)
+                if (!(j.playlist && files.length))
+                    throw new Error(
+                        j.errLine || 'yt-dlp failed (exit ' + code + ')',
+                    )
+            }
+        }
+        j.files = await collect(j.dir)
+        if (!j.files.length)
+            throw new Error('finished but no file was produced')
+        j.pct = 100
+        j.stage = 'ready'
+        j.speed = j.eta = null
+        j.touch = Date.now()
+        end(j, 'ready')
+        j.endedAt = 0
+    } catch (e) {
+        if (!j.cancelled) {
+            warn('job ' + j.id.slice(0, 6) + ' failed:', e.message)
+            if (j.tail.length)
+                console.log(j.tail.map((x) => '      ' + x).join('\n'))
+            j.error = e.message
+            j.stage = 'failed'
+            end(j, 'error')
+            rmDir(j)
+        }
+    } finally {
+        if (j.cancelled) rmDir(j)
+        running--
+        pump()
+    }
+}
+
+function pump() {
+    for (const j of jobs.values()) {
+        if (running >= CFG.concurrent) break
+        if (j.status === 'queued') start(j)
+    }
+}
+
+function createJob(u, o) {
+    const id = crypto.randomBytes(12).toString('hex')
+    const dir = path.join(CFG.work, 'j-' + id)
+    fs.mkdirSync(dir, { mode: 0o700 })
+    const j = {
+        id,
+        o,
+        url: u.href,
+        dir,
+        playlist: o.playlist || u.listOnly,
+        status: 'queued',
+        stage: 'queued',
+        pct: 0,
+        speed: null,
+        eta: null,
+        item: 0,
+        n: 0,
+        run: 0,
+        runs: 1,
+        stageN: 0,
+        error: null,
+        errLine: '',
+        tail: [],
+        files: [],
+        inflight: 0,
+        touch: Date.now(),
+        doneAt: 0,
+        endedAt: 0,
+        cancelled: false,
+        proc: null,
+    }
+    jobs.set(id, j)
+    pump()
+    return j
+}
+
+function cancel(j) {
+    j.cancelled = true
+    if (j.proc) j.proc.kill('SIGTERM')
+    j.stage = 'removed'
+    end(j, 'gone')
+    rmDir(j)
+}
+
+const deadline = (j) =>
+    j.files.length && j.files.every((f) => f.done)
+        ? j.doneAt + CFG.grace
+        : j.touch + CFG.ttl
+function view(j) {
+    let expiresIn = null
+    if (j.status === 'ready' && j.inflight === 0)
+        expiresIn = Math.max(0, Math.ceil((deadline(j) - Date.now()) / 1000))
+    return {
+        id: j.id,
+        status: j.status,
+        stage: j.stage,
+        pct: Math.round(j.pct * 10) / 10,
+        speed: j.speed,
+        eta: j.eta,
+        item: j.item,
+        n: j.n,
+        error: j.error,
+        expiresIn,
+        files:
+            j.status === 'ready'
+                ? j.files.map((f, i) => ({
+                      name: f.name,
+                      size: f.size,
+                      done: f.done,
+                      url: `/dl/${j.id}/${i}`,
+                  }))
+                : [],
+        zip:
+            j.status === 'ready' && HAS_ZIP && j.files.length > 1
+                ? `/dl/${j.id}/all.zip`
+                : null,
+    }
+}
+
+setInterval(() => {
+    const now = Date.now()
+    for (const j of jobs.values()) {
+        if (j.status === 'ready' && j.inflight === 0 && now >= deadline(j)) {
+            j.stage = 'removed'
+            end(j, 'expired')
+            rmDir(j)
+        } else if (
+            j.status === 'running' &&
+            now - j.startedAt > CFG.jobTimeout
+        ) {
+            if (j.proc) j.proc.kill('SIGKILL')
+        } else if (j.endedAt && now - j.endedAt > 10 * 60e3) jobs.delete(j.id)
+    }
+}, 2000).unref()
+
+const dispo = (name) => {
+    const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
+    return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())}`
+}
+
+function afterDelivery(j) {
+    j.touch = Date.now()
+    if (j.files.every((f) => f.done) && !j.doneAt) j.doneAt = Date.now()
+}
+
+function serveFile(req, res, j, f) {
+    const full = path.join(j.dir, f.name)
+    const size = f.size
+    let start = 0,
+        endB = size - 1,
+        code = 200
+    const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '')
+    if (m && (m[1] || m[2])) {
+        if (m[1]) {
+            start = +m[1]
+            if (m[2]) endB = Math.min(+m[2], size - 1)
+        } else {
+            start = Math.max(0, size - +m[2])
+        }
+        if (start > endB || start >= size) {
+            res.writeHead(416, {
+                'Content-Range': `bytes */${size}`,
+            })
+            return res.end()
+        }
+        code = 206
+    }
+    const headers = {
+        'Content-Type':
+            MIME[path.extname(f.name).toLowerCase()] ||
+            'application/octet-stream',
+        'Content-Length': endB - start + 1,
+        'Accept-Ranges': 'bytes',
+        'Content-Disposition': dispo(f.name),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+    }
+    if (code === 206)
+        headers['Content-Range'] = `bytes ${start}-${endB}/${size}`
+    res.writeHead(code, headers)
+    if (req.method === 'HEAD') return res.end()
+    j.inflight++
+    const rs = fs.createReadStream(full, {
+        start,
+        end: endB,
+    })
+    let released = false
+    const release = (ok) => {
+        if (released) return
+        released = true
+        j.inflight--
+        if (ok && endB === size - 1) f.done = true
+        afterDelivery(j)
+    }
+    rs.on('error', () => {
+        release(false)
+        res.destroy()
+    })
+    res.on('finish', () => release(true))
+    res.on('close', () => release(false))
+    rs.pipe(res)
+}
+
+function serveZip(req, res, j) {
+    const name =
+        (j.files[0].name.replace(/\.[^.]+$/, '').slice(0, 80) || 'grab') +
+        '.zip'
+    res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': dispo(name),
+        'Cache-Control': 'no-store',
+    })
+    if (req.method === 'HEAD') return res.end()
+    j.inflight++
+    const z = spawn(
+        'zip',
+        ['-0', '-q', '-X', '-', ...j.files.map((f) => './' + f.name)],
+        {
+            cwd: j.dir,
+            stdio: ['ignore', 'pipe', 'ignore'],
+        },
+    )
+    let zipOk = false,
+        sent = false,
+        released = false,
+        marked = false
+    const mark = () => {
+        if (marked || !zipOk || !sent) return
+        marked = true
+        j.files.forEach((f) => {
+            f.done = true
+        })
+        afterDelivery(j)
+    }
+    z.on('close', (code) => {
+        zipOk = code === 0
+        mark()
+    })
+    z.stdout.pipe(res)
+    res.on('finish', () => {
+        sent = true
+        mark()
+    })
+    res.on('close', () => {
+        if (released) return
+        released = true
+        if (!zipOk) z.kill('SIGKILL')
+        j.inflight--
+        afterDelivery(j)
+    })
+}
+
+const PUB = path.join(__dirname, 'public')
+async function route(req, res) {
+    const ip = req.socket.remoteAddress
+    if (!CFG.anyIp && !privateIp(ip))
+        return send(res, 403, 'LAN / tailscale only')
+
+    const u = new URL(req.url, 'http://x')
+    const p = u.pathname
+
+    if (CFG.token) {
+        const tk = u.searchParams.get('token')
+        if (tk && safeEq(tk, CFG.token)) {
+            u.searchParams.delete('token')
+            res.writeHead(302, {
+                'Set-Cookie': `gt=${encodeURIComponent(CFG.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000`,
+                Location: u.pathname + (u.search || ''),
+            })
+            return res.end()
+        }
+        const c = /(?:^|;\s*)gt=([^;]+)/.exec(req.headers.cookie || '')
+        let given = ''
+        try {
+            given = c ? decodeURIComponent(c[1]) : ''
+        } catch {}
+        if (!given || !safeEq(given, CFG.token))
+            return send(
+                res,
+                401,
+                'locked. open the page once with ?token=YOUR_TOKEN',
+            )
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        const o = req.headers.origin
+        if (o) {
+            let h = ''
+            try {
+                h = new URL(o).host
+            } catch {}
+            if (h !== req.headers.host)
+                return json(res, 403, {
+                    error: 'bad origin',
+                })
+        }
+    }
+
+    if (p === '/api/config' && req.method === 'GET') {
+        return json(res, 200, {
+            ytdlp: YTDLP_V,
+            ffmpeg: !!FFMPEG_V,
+            zip: HAS_ZIP,
+            anySite: CFG.anySite,
+            maxPlaylist: CFG.maxPlaylist,
+            ttlMin: Math.round(CFG.ttl / 60e3),
+            graceSec: Math.round(CFG.grace / 1e3),
+            cookies: fs.existsSync(CFG.cookies),
+        })
+    }
+
+    if (p === '/api/info' && req.method === 'POST') {
+        let b
+        try {
+            b = await readBody(req)
+        } catch (e) {
+            return json(res, 400, {
+                error: e.message,
+            })
+        }
+        const url = parseUrl(b.url)
+        if (!url)
+            return json(res, 400, {
+                error: CFG.anySite
+                    ? "that doesn't look like a valid link"
+                    : 'only youtube links are allowed (set ANY_SITE=1 to lift this)',
+            })
+        try {
+            return json(
+                res,
+                200,
+                await cachedInfo(url, !!b.playlist || url.listOnly),
+            )
+        } catch (e) {
+            return json(res, 502, {
+                error: e.message,
+            })
+        }
+    }
+
+    if (p === '/api/jobs' && req.method === 'POST') {
+        let b
+        try {
+            b = await readBody(req)
+        } catch (e) {
+            return json(res, 400, {
+                error: e.message,
+            })
+        }
+        const url = parseUrl(b.url)
+        if (!url)
+            return json(res, 400, {
+                error: 'invalid link',
+            })
+        if (
+            [...jobs.values()].filter((j) =>
+                ['queued', 'running', 'ready'].includes(j.status),
+            ).length >= CFG.maxLive
+        )
+            return json(res, 429, {
+                error: 'server is full, try again in a bit',
+            })
+        return json(res, 200, {
+            id: createJob(url, parseOpts(b)).id,
+        })
+    }
+
+    if (p === '/api/status' && req.method === 'GET') {
+        const ids = (u.searchParams.get('ids') || '')
+            .split(',')
+            .filter((x) => /^[0-9a-f]{24}$/.test(x))
+            .slice(0, 40)
+        const out = {}
+        for (const id of ids) out[id] = jobs.has(id) ? view(jobs.get(id)) : null
+        return json(res, 200, out)
+    }
+
+    let m = /^\/api\/jobs\/([0-9a-f]{24})$/.exec(p)
+    if (m && req.method === 'DELETE') {
+        const j = jobs.get(m[1])
+        if (j && j.status !== 'gone' && j.status !== 'expired') cancel(j)
+        return json(res, 200, {
+            ok: true,
+        })
+    }
+
+    m = /^\/dl\/([0-9a-f]{24})\/(\d+|all\.zip)$/.exec(p)
+    if (m && (req.method === 'GET' || req.method === 'HEAD')) {
+        const j = jobs.get(m[1])
+        if (!j || j.status !== 'ready')
+            return send(res, 404, 'gone: this file was already cleaned up')
+        if (m[2] === 'all.zip')
+            return HAS_ZIP && j.files.length > 1
+                ? serveZip(req, res, j)
+                : send(res, 404, 'no zip')
+        const f = j.files[+m[2]]
+        return f ? serveFile(req, res, j, f) : send(res, 404, 'no such file')
+    }
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+        const rel =
+            p === '/' ? 'index.html' : decodeURIComponent(p).replace(/^\/+/, '')
+        const full = path.normalize(path.join(PUB, rel))
+        if (
+            full.startsWith(PUB + path.sep) &&
+            fs.existsSync(full) &&
+            fs.statSync(full).isFile()
+        ) {
+            const type =
+                MIME[path.extname(full).toLowerCase()] ||
+                'application/octet-stream'
+            res.writeHead(200, {
+                'Content-Type': type,
+                'Cache-Control': 'no-cache',
+                'X-Content-Type-Options': 'nosniff',
+            })
+            return req.method === 'HEAD'
+                ? res.end()
+                : fs.createReadStream(full).pipe(res)
+        }
+    }
+    send(res, 404, 'not found')
+}
+
+const server = http.createServer((req, res) => {
+    route(req, res).catch((e) => {
+        console.error(e)
+        if (!res.headersSent)
+            json(res, 500, {
+                error: 'server error',
+            })
+        else res.destroy()
+    })
+})
+server.requestTimeout = 0
+
+server.listen(CFG.port, CFG.host, () => {
+    console.log()
+    say('aitji grab-web')
+    say('yt-dlp  > ' + YTDLP_V)
+    say('ffmpeg  > ' + FFMPEG_V.replace(/^ffmpeg version\s+/, '').split(' ')[0])
+    say('zip     > ' + (HAS_ZIP ? 'yes' : 'no (multi-file zip disabled)'))
+    say('work    > ' + CFG.work + '  (wiped on start / exit)')
+    if (fs.existsSync(CFG.cookies)) say('cookies  > ' + CFG.cookies)
+    say(
+        'access  > ' +
+            (CFG.anyIp ? 'ANY IP' : 'private ranges + tailscale only') +
+            (CFG.token ? ' + token' : ''),
+    )
+    console.log()
+    say('open:')
+    say('  http://localhost:' + CFG.port)
+    try {
+        for (const [name, list] of Object.entries(os.networkInterfaces()))
+            for (const a of list || [])
+                if (a.family === 'IPv4' && !a.internal)
+                    say(
+                        `  http://${a.address}:${CFG.port}   (${/^100\./.test(a.address) || /tailscale/i.test(name) ? 'tailscale' : name})`,
+                    )
+    } catch {
+        say('  (could not list addresses, use your tailscale IP)')
+    }
+    console.log()
+})
+
+function shutdown() {
+    for (const j of jobs.values()) if (j.proc) j.proc.kill('SIGTERM')
+    try {
+        fs.rmSync(CFG.work, {
+            recursive: true,
+            force: true,
+        })
+    } catch {}
+    process.exit(0)
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
