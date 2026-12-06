@@ -39,4 +39,7 @@ pkill -x grab-web
 
 `git pull` then build again
 
+## see also
+- [@js](https://github.com/aitji/grab-web/tree/@js), grab-web but in javascript
+
 protect by `MIT License`
