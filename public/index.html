@@ -105,7 +105,22 @@
                                 >max 30 fps</span
                             ></label
                         >
+                        <label class="chip"
+                            ><input type="radio" name="fps" value="24" /><span
+                                >max 24 fps</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="fps" value="15" /><span
+                                >max 15 fps</span
+                            ></label
+                        >
                     </div>
+                    <p class="hint" id="fps-hint" hidden>
+                        sites rarely have streams this slow, so it's re-encoded
+                        to h.264 after the download. slower, especially on a
+                        phone.
+                    </p>
                 </div>
 
                 <div class="field" data-for="av video split">

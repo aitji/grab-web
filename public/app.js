@@ -109,17 +109,21 @@
     function pickVideo() {
         const lim = val('res') === 'best' || !val('res') ? 1e9 : +val('res')
         const fcap = +val('fps') || 0
-        let c = info.vf.filter(
-            (f) => f.h <= lim && (!fcap || !f.r || f.r <= fcap),
-        )
-        if (flag('h264')) {
-            const a = c.filter((f) => f.c.startsWith('avc1'))
-            if (a.length) c = a
-        } else if (val('container') === 'webm') {
-            const vp = c.filter((f) => f.c.startsWith('vp09')),
-                av = c.filter((f) => f.c.startsWith('av01'))
-            c = vp.length ? vp : av.length ? av : c
+        const base = info.vf.filter((f) => f.h <= lim)
+        const narrow = (list) => {
+            if (flag('h264')) {
+                const a = list.filter((f) => f.c.startsWith('avc1'))
+                return a.length ? a : list
+            }
+            if (val('container') === 'webm') {
+                const vp = list.filter((f) => f.c.startsWith('vp09')),
+                    av = list.filter((f) => f.c.startsWith('av01'))
+                return vp.length ? vp : av.length ? av : list
+            }
+            return list
         }
+        let c = narrow(fcap ? base.filter((f) => !f.r || f.r <= fcap) : base)
+        if (!c.length) c = narrow(base)
         if (!c.length) return null
         const top = Math.max(...c.map((f) => f.h))
         return c
@@ -248,7 +252,21 @@
             }
         } else {
             const v = pickVideo()
-            if (v) addStream(v, true, `${v.h}p${v.r > 30 ? v.r : ''} ${v.c}`)
+            const fcap = +val('fps') || 0,
+                vk = v && (v.b || (v.s ? (v.s * 8) / dur / 1000 : 0))
+            if (v && fcap && v.r > fcap * 1.05 && vk) {
+                const f =
+                    v.c.startsWith('avc1') || val('container') === 'webm'
+                        ? 1
+                        : 1.3
+                const kb = Math.max(100, vk * (fcap / v.r) ** 0.7 * f)
+                add(
+                    kb * 125 * span,
+                    true,
+                    `${v.h}p${v.r > 30 ? v.r : ''} ${v.c} → ${fcap} fps`,
+                )
+            } else if (v)
+                addStream(v, true, `${v.h}p${v.r > 30 ? v.r : ''} ${v.c}`)
             else
                 addStream(
                     { h: +val('res') || 1080 },
@@ -411,6 +429,7 @@
                     : `${i.value} · ${kbpsOf(fmt, i.value)}k`
         })
         $('#aq-hint').hidden = !copy
+        $('#fps-hint').hidden = ![24, 15].includes(+val('fps'))
         if (copy)
             $('#aq-hint').textContent =
                 `${fmt} keeps the original audio untouched on best. a lower pick re-encodes it down to that bitrate (never above the original).`

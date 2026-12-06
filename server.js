@@ -456,7 +456,7 @@ function parseOpts(b) {
         res: RES.includes(+b.res) ? +b.res : 0,
         container: pick(b.container, ['mp4', 'mkv', 'webm'], 'mp4'),
         h264: !!b.h264,
-        fps: [60, 30, 24].includes(+b.fps) ? +b.fps : 0,
+        fps: [60, 30, 24, 15].includes(+b.fps) ? +b.fps : 0,
         afmt:
             {
                 ogg: 'vorbis',
@@ -949,6 +949,117 @@ async function recode(j) {
     }
 }
 
+function probeVideo(file) {
+    return new Promise((ok) => {
+        const p = spawn(
+            'ffprobe',
+            [
+                '-v',
+                'error',
+                '-select_streams',
+                'v:0',
+                '-show_entries',
+                'stream=codec_name,avg_frame_rate,bit_rate:format=duration,size',
+                '-of',
+                'json',
+                file,
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'] },
+        )
+        let out = ''
+        p.stdout.on('data', (d) => (out += d))
+        p.on('error', () => ok(null))
+        p.on('close', () => {
+            try {
+                const j = JSON.parse(out),
+                    s = j.streams[0]
+                const [a, b] = String(s.avg_frame_rate).split('/').map(Number)
+                const fps = b ? a / b : 0
+                const dur = +j.format.duration || 0
+                const kbps =
+                    (+s.bit_rate || 0) / 1000 ||
+                    (dur
+                        ? Math.max(100, (+j.format.size * 8) / dur / 1000 - 128)
+                        : 0)
+                ok({ codec: s.codec_name, fps, kbps })
+            } catch {
+                ok(null)
+            }
+        })
+    })
+}
+async function lowerFps(j) {
+    const cap = j.o.fps
+    if (!cap || j.o.mode === 'audio') return
+    j.phase = 'post'
+    j.stage = 'lowering framerate'
+    j.speed = j.eta = null
+    for (const f of j.files) {
+        if (j.cancelled) return
+        if (j.o.mode === 'split' && /_audio\.[^.]+$/.test(f.name)) continue
+        const src = path.join(j.dir, f.name)
+        const v = await probeVideo(src)
+        if (!v || !v.fps || !v.kbps || v.fps <= cap * 1.05) continue
+        const webm = path.extname(f.name).toLowerCase() === '.webm'
+        const factor = webm || v.codec === 'h264' ? 1 : 1.3
+        const kb = Math.max(
+            100,
+            Math.round(v.kbps * (cap / v.fps) ** 0.7 * factor),
+        )
+        const enc = webm
+            ? [
+                  '-c:v:0',
+                  'libvpx-vp9',
+                  '-b:v:0',
+                  kb + 'k',
+                  '-deadline',
+                  'realtime',
+                  '-cpu-used',
+                  '8',
+                  '-row-mt',
+                  '1',
+              ]
+            : [
+                  '-c:v:0',
+                  'libx264',
+                  '-preset',
+                  'veryfast',
+                  '-b:v:0',
+                  kb + 'k',
+                  '-maxrate:v:0',
+                  Math.round(kb * 1.5) + 'k',
+                  '-bufsize:v:0',
+                  kb * 2 + 'k',
+                  '-pix_fmt',
+                  'yuv420p',
+              ]
+        const tmp = path.join(j.dir, '.fr' + path.extname(f.name))
+        const code = await ffmpeg(j, [
+            '-y',
+            '-v',
+            'error',
+            '-i',
+            src,
+            '-map',
+            '0',
+            '-c',
+            'copy',
+            '-filter:v:0',
+            'fps=' + cap,
+            ...enc,
+            '-map_metadata',
+            '0',
+            tmp,
+        ])
+        const st =
+            code === 0 ? await fs.promises.stat(tmp).catch(() => null) : null
+        if (st && st.size > 0) {
+            await fs.promises.rename(tmp, src).catch(() => {})
+            f.size = st.size
+        } else fs.rm(tmp, { force: true }, () => {})
+    }
+}
+
 async function restyle(j) {
     const { lower, space } = j.o
     if (!lower && !space) return
@@ -1022,6 +1133,8 @@ async function start(j) {
         j.files = await collect(j.dir)
         if (!j.files.length)
             throw new Error('finished but no file was produced')
+        await lowerFps(j)
+        if (j.cancelled) return
         await recode(j)
         if (j.cancelled) return
         await restyle(j)
