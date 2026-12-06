@@ -282,7 +282,8 @@ const killTree = (p, sig = 'SIGTERM') => {
 
 const JUNK = /\.(part|ytdl|temp|tmp)$|\.part-Frag\d+|\.ytdl$/i
 const hasCookies = () => fs.existsSync(CFG.cookies)
-const NEEDS_LOGIN =/sign in to confirm|not a bot|confirm your age|age-restricted|inappropriate for some users|private video|members-only|members only|join this channel|login required|log in|authentication/i
+const NEEDS_LOGIN =
+    /sign in to confirm|not a bot|confirm your age|age-restricted|inappropriate for some users|private video|members-only|members only|join this channel|login required|log in|authentication/i
 const needCookies = new Set()
 
 function baseArgs(dir, prof = {}) {
@@ -404,6 +405,7 @@ function putInfo(key, r) {
     dropRaw(infoCache.get(key))
     infoCache.delete(key)
     infoCache.set(key, { t: Date.now(), v: r.v, raw: r.raw })
+    wakeHk()
     while (infoCache.size > 30) {
         const k = infoCache.keys().next().value
         dropRaw(infoCache.get(k))
@@ -1436,6 +1438,11 @@ function createJob(u, o) {
         proc: null,
     }
     jobs.set(id, j)
+    wakeHk()
+    if (sseTimer) {
+        clearTimeout(sseTimer)
+        sseTimer = setTimeout(sseTick, 250)
+    }
     pump()
     return j
 }
@@ -1484,7 +1491,9 @@ function view(j) {
     }
 }
 
-setInterval(() => {
+let hkTimer = null
+function housekeep() {
+    hkTimer = null
     const now = Date.now()
     for (const [k, e] of infoCache)
         if (now - e.t > CFG.infoTtl) {
@@ -1504,7 +1513,19 @@ setInterval(() => {
             killTree(j.proc, 'SIGKILL')
         } else if (j.endedAt && now - j.endedAt > 10 * 60e3) jobs.delete(j.id)
     }
-}, 2000).unref()
+    if (jobs.size || infoCache.size) {
+        const busy = [...jobs.values()].some(
+            (j) => j.status === 'running' || j.status === 'queued',
+        )
+        hkTimer = setTimeout(housekeep, busy ? 2000 : 5 * 60e3)
+        hkTimer.unref()
+    }
+}
+const wakeHk = () => {
+    if (hkTimer) return
+    hkTimer = setTimeout(housekeep, 2000)
+    hkTimer.unref()
+}
 
 const subs = new Set()
 let sseTimer = null
@@ -1535,10 +1556,14 @@ function sseTick() {
         }
         if (now - sub.at > 10e3) sseSend(sub, 'ping', now)
     }
-    if (!subs.size) {
-        clearInterval(sseTimer)
-        sseTimer = null
-    }
+    if (!subs.size) return (sseTimer = null)
+    const active = [...subs].some((sub) =>
+        sub.ids.some((id) => {
+            const j = jobs.get(id)
+            return j && (j.status === 'queued' || j.status === 'running')
+        }),
+    )
+    sseTimer = setTimeout(sseTick, active ? 250 : 1500)
 }
 function sseOpen(req, res, ids) {
     if (subs.size >= CFG.maxSse)
@@ -1558,7 +1583,7 @@ function sseOpen(req, res, ids) {
     req.on('close', gone)
     res.on('error', gone)
     sseSend(sub, 'hello', '1')
-    if (!sseTimer) sseTimer = setInterval(sseTick, 250)
+    clearTimeout(sseTimer)
     sseTick()
 }
 
