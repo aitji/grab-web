@@ -20,6 +20,7 @@ const CFG = {
     anySite: (env.ANY_SITE ?? '1') === '1',
     anyIp: (env.ALLOW_ANY_IP ?? '1') === '1',
     concurrent: +env.MAX_CONCURRENT || 2,
+    fragments: Math.max(1, +env.FRAGMENTS || 4),
     maxLive: +env.MAX_JOBS || 25,
     maxPlaylist: +env.MAX_PLAYLIST || 50,
     ttl: (+env.TTL_MIN || 15) * 60e3,
@@ -176,20 +177,117 @@ function parseUrl(raw) {
     }
 }
 
-const lastError = (text) => {
-    const l = String(text || '')
+const errLines = (text) =>
+    String(text || '')
         .split('\n')
         .map((x) => x.trim())
         .filter((x) => /^ERROR:/i.test(x))
-        .pop()
-    return l
-        ? l.replace(/^ERROR:\s*(\[[^\]]+\]\s*[\w-]*:?\s*)?/i, '').slice(0, 300)
-        : ''
+const cleanErr = (l) =>
+    l.replace(/^ERROR:\s*(\[[^\]]+\]\s*[\w-]*:?\s*)?/i, '').slice(0, 300)
+const lastError = (text) => {
+    const l = errLines(text).pop()
+    return l ? cleanErr(l) : ''
 }
 
-function baseArgs(dir) {
+const FATAL = [
+    [
+        /sign in to confirm|not a bot/i,
+        'youtube wants a login (bot check). put a cookies.txt in ~/cookies.txt and try again',
+    ],
+    [
+        /confirm your age|age-restricted|inappropriate for some users/i,
+        'age-restricted video, needs a cookies.txt from a logged-in account',
+    ],
+    [
+        /private video|members-only|members only|join this channel/i,
+        'this video is private or members-only',
+    ],
+    [
+        /not available in your country|geo.?restrict|blocked.*(country|region)/i,
+        'this video is blocked in your region',
+    ],
+    [
+        /premieres in|live event will begin|will begin in/i,
+        "this video hasn't started yet (premiere / scheduled live)",
+    ],
+    [
+        /video unavailable|not available|has been removed|terminated|no longer available|does not exist|copyright/i,
+        'this video is unavailable (removed, private or blocked)',
+    ],
+    [
+        /unsupported url|not a valid url|no suitable extractor/i,
+        "that link isn't supported",
+    ],
+    [/no space left|ENOSPC|disk quota/i, 'storage is full, free some space'],
+    [
+        /permission denied|EACCES|read-only file system/i,
+        'no permission to write in the work folder',
+    ],
+    [
+        /ffmpeg.*(not found|not installed)|ffprobe.*not found|ENOENT.*(ffmpeg|yt-dlp)|spawn .* ENOENT/i,
+        'yt-dlp / ffmpeg could not start (pkg install yt-dlp ffmpeg)',
+    ],
+]
+
+const SOFT = [
+    [
+        /requested format.*not available/i,
+        'no stream matches those options, try another quality / format',
+        true,
+    ],
+    [
+        /too many requests|HTTP Error 429/i,
+        'rate limited by the site, wait a few minutes and retry',
+    ],
+    [
+        /HTTP Error 403|forbidden/i,
+        'the site refused the download (403), retry or add a cookies.txt',
+    ],
+    [
+        /network is unreachable|name or service not known|getaddrinfo|temporary failure in name resolution|no address associated/i,
+        'no internet connection',
+    ],
+    [
+        /unable to extract|nsig|n.?challenge|signature|please report/i,
+        'youtube changed something, update yt-dlp (pip install -U yt-dlp)',
+    ],
+    [
+        /did not get any data blocks|fragment|\[Errno 2\]|incompleteread|connection (reset|aborted|broken)|timed? ?out|HTTP Error 5\d\d|unable to download (video|webpage)|transporterror|ssl|eof occurred/i,
+        'the stream kept dropping pieces (flaky connection or the site throttled us)',
+    ],
+]
+function explain(text) {
+    const t = String(text || '')
+    for (const [re, msg] of FATAL) if (re.test(t)) return { msg, retry: false }
+    for (const [re, msg, loose] of SOFT)
+        if (re.test(t)) return { msg, retry: true, loose: !!loose }
+    const last =
+        t
+            .split('\n')
+            .filter((x) => x.trim())
+            .pop() || ''
+    return { msg: last.trim().slice(0, 300), retry: true }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const killTree = (p, sig = 'SIGTERM') => {
+    if (!p) return
+    try {
+        process.kill(-p.pid, sig)
+    } catch {
+        try {
+            p.kill(sig)
+        } catch {}
+    }
+}
+
+const JUNK = /\.(part|ytdl|temp|tmp)$|\.part-Frag\d+|\.ytdl$/i
+const hasCookies = () => fs.existsSync(CFG.cookies)
+const NEEDS_LOGIN =/sign in to confirm|not a bot|confirm your age|age-restricted|inappropriate for some users|private video|members-only|members only|join this channel|login required|log in|authentication/i
+const needCookies = new Set()
+
+function baseArgs(dir, prof = {}) {
     const a = []
-    if (fs.existsSync(CFG.cookies)) {
+    if (prof.cookies && hasCookies()) {
         const t = path.join(dir, '.cookies.txt')
         try {
             fs.copyFileSync(CFG.cookies, t)
@@ -198,8 +296,14 @@ function baseArgs(dir) {
     }
     a.push(
         '--extractor-args',
-        `youtube:player_client=${CFG.client}`,
+        `youtube:player_client=${prof.client || CFG.client}`,
         '--no-colors',
+        '--socket-timeout',
+        '30',
+        '--retries',
+        '10',
+        '--extractor-retries',
+        '3',
     )
     return a
 }
@@ -213,11 +317,11 @@ const rawFile = (key) =>
             '.json',
     )
 
-function info(u, playlist) {
+function info(u, playlist, cookies = false) {
     return new Promise((ok, no) => {
         const dir = fs.mkdtempSync(path.join(CFG.work, 'i-'))
         const args = [
-            ...baseArgs(dir),
+            ...baseArgs(dir, { cookies }),
             '--no-warnings',
             '-J',
             ...(playlist
@@ -231,7 +335,11 @@ function info(u, playlist) {
         })
         let out = '',
             err = ''
-        const t = setTimeout(() => p.kill('SIGKILL'), 60e3)
+        let timedOut = false
+        const t = setTimeout(() => {
+            timedOut = true
+            p.kill('SIGKILL')
+        }, 60e3)
         p.stdout.on('data', (d) => {
             out += d
             if (out.length > 40e6) p.kill('SIGKILL')
@@ -246,10 +354,17 @@ function info(u, playlist) {
         p.on('close', (code) => {
             clearTimeout(t)
             fs.rm(dir, { recursive: true, force: true }, () => {})
-            if (code !== 0)
-                return no(
-                    new Error(lastError(err) || 'could not read that link'),
+            if (code !== 0) {
+                const x = explain(errLines(err).map(cleanErr).join('\n'))
+                const e = new Error(
+                    timedOut
+                        ? 'timed out reading that link (slow or blocked)'
+                        : x.msg || 'could not read that link',
                 )
+                e.retry = timedOut || x.retry
+                e.login = NEEDS_LOGIN.test(errLines(err).join('\n'))
+                return no(e)
+            }
             let v
             try {
                 v = shape(JSON.parse(out), u)
@@ -261,6 +376,25 @@ function info(u, playlist) {
             fs.writeFile(f, out, (e) => ok({ v, raw: e ? null : f }))
         })
     })
+}
+
+async function infoRetry(u, playlist) {
+    const withC = needCookies.has(u.href)
+    try {
+        return await info(u, playlist, withC)
+    } catch (e) {
+        if (e.login && !withC && hasCookies()) {
+            needCookies.add(u.href)
+            return info(u, playlist, true)
+        }
+        if (e.retry === false) {
+            if (e.login && withC)
+                e.message += ' (cookies.txt was used, it may be expired)'
+            throw e
+        }
+        await sleep(1200)
+        return info(u, playlist, withC)
+    }
 }
 
 const infoCache = new Map()
@@ -282,7 +416,7 @@ function cachedInfo(u, playlist) {
     if (hit && Date.now() - hit.t < CFG.infoTtl) return Promise.resolve(hit.v)
     let f = flights.get(key)
     if (!f) {
-        f = info(u, playlist)
+        f = infoRetry(u, playlist)
             .then((r) => {
                 putInfo(key, r)
                 return r.v
@@ -543,23 +677,32 @@ function nameTemplate(o, pl) {
     return base.trim() || '%(title)s'
 }
 
-function buildRuns(j) {
+function buildRuns(j, prof = {}) {
     const o = j.o,
         dir = j.dir.replace(/%/g, '%%'),
         pl = j.playlist
     const common = [
-        ...baseArgs(j.dir),
+        ...baseArgs(j.dir, { ...prof, cookies: j.cookies }),
         '--newline',
         '--no-mtime',
         '--concurrent-fragments',
+        String(prof.conc || CFG.fragments),
+        '--fragment-retries',
         '10',
+        '--retry-sleep',
+        'fragment:exp=1:15',
+        '--retry-sleep',
+        'http:exp=1:15',
+        ...(prof.ffmpegHls
+            ? ['--downloader', 'm3u8:ffmpeg']
+            : ['--abort-on-unavailable-fragments']),
         '--trim-filenames',
         '160',
         pl ? '--yes-playlist' : '--no-playlist',
         ...(pl
             ? ['--playlist-end', String(CFG.maxPlaylist), '--ignore-errors']
             : []),
-        ...(j.infoFile ? ['--load-info-json', j.infoFile] : []),
+        ...(prof.reuse && j.infoFile ? ['--load-info-json', j.infoFile] : []),
         '--progress-template',
         DL_T,
         '--progress-template',
@@ -572,7 +715,7 @@ function buildRuns(j) {
         ex.push('--download-sections', `*${o.from || '0'}-${o.to || 'inf'}`)
     const nameBase = nameTemplate(o, pl)
     const out = (suffix) => ['-o', `${dir}/${nameBase}${suffix}.%(ext)s`]
-    const end = j.infoFile ? [] : ['--', j.url]
+    const end = prof.reuse && j.infoFile ? [] : ['--', j.url]
     const thumb = ['--embed-thumbnail', '--convert-thumbnails', 'jpg']
 
     const v =
@@ -588,6 +731,8 @@ function buildRuns(j) {
     const cap = o.res ? `b[height<=${o.res}]` : 'b'
     const vOnlyFmt = `${vcs.join('/')}/${v}/bv*/${cap}`
     const merge = `${o.container}/mkv`
+    const L = j.loose
+    const vLoose = o.res ? `bv*[height<=${o.res}]` : 'bv*'
 
     if (o.mode === 'audio') {
         const lossless = ['flac', 'wav', 'alac', 'best'].includes(o.afmt)
@@ -600,7 +745,7 @@ function buildRuns(j) {
                     ...common,
                     ...ex,
                     '-f',
-                    `${sel}/b`,
+                    L ? 'ba/b' : `${sel}/b`,
                     '-x',
                     '--audio-format',
                     o.afmt,
@@ -620,7 +765,9 @@ function buildRuns(j) {
                     ...common,
                     ...ex,
                     '-f',
-                    `${vc}+${ba}/${v}+${ba}/${v}+ba/bv*+ba/${cap}`,
+                    L
+                        ? `${vLoose}+ba/${cap}/bv*+ba/b`
+                        : `${vc}+${ba}/${v}+${ba}/${v}+ba/bv*+ba/${cap}`,
                     '--merge-output-format',
                     merge,
                     ...(o.subs
@@ -647,7 +794,7 @@ function buildRuns(j) {
                     ...common,
                     ...ex,
                     '-f',
-                    vOnlyFmt,
+                    L ? `${vLoose}/${cap}/bv*/b` : vOnlyFmt,
                     '--remux-video',
                     o.container,
                     ...(o.thumb ? thumb : []),
@@ -665,7 +812,7 @@ function buildRuns(j) {
                 ...common,
                 ...ex,
                 '-f',
-                vOnlyFmt,
+                L ? `${vLoose}/${cap}/bv*/b` : vOnlyFmt,
                 '--remux-video',
                 o.container,
                 ...out('_video'),
@@ -678,7 +825,7 @@ function buildRuns(j) {
                 ...common,
                 ...ex,
                 '-f',
-                `${ba}/ba/b`,
+                L ? 'ba/b' : `${ba}/ba/b`,
                 '-x',
                 '--audio-format',
                 o.track === 'opus'
@@ -789,6 +936,8 @@ function onLine(j, run, line) {
         }
     } else if (/^ERROR:/i.test(line)) {
         j.errLine = lastError(line) || j.errLine
+        j.errs.push(cleanErr(line))
+        if (j.errs.length > 30) j.errs.shift()
     } else if (j.phase === 'prep') {
         const hit = PREP.find(([re]) => re.test(line))
         if (hit) j.stage = hit[1]
@@ -805,6 +954,7 @@ function runOne(j, run) {
         j.item = 0
         const p = spawn(CFG.ytdlp, run.args, {
             stdio: ['ignore', 'pipe', 'pipe'],
+            detached: true,
         })
         j.proc = p
         let buf = ''
@@ -820,18 +970,17 @@ function runOne(j, run) {
         p.stdout.on('data', feed)
         p.stderr.on('data', feed)
         p.on('error', no)
-        p.on('close', (code) => {
+        p.on('close', (code, sig) => {
             j.proc = null
-            ok(code)
+            if (buf.trim()) onLine(j, run, buf.trim())
+            ok(code ?? (sig ? 'signal ' + sig : -1))
         })
     })
 }
 
 async function collect(dir) {
     const names = (await fs.promises.readdir(dir))
-        .filter(
-            (n) => !n.startsWith('.') && !/\.(part|ytdl|temp|tmp)$/i.test(n),
-        )
+        .filter((n) => !n.startsWith('.') && !JUNK.test(n))
         .sort()
     const files = []
     for (const name of names) {
@@ -1087,6 +1236,98 @@ const end = (j, status) => {
     j.endedAt = Date.now()
 }
 
+const ATTEMPTS = [
+    { name: 'fast', conc: CFG.fragments, reuse: true },
+    { name: 'safe', conc: 1, reuse: false },
+    { name: 'ffmpeg', conc: 1, reuse: false, ffmpegHls: true },
+]
+
+async function scrub(dir, keep, playlist) {
+    for (const n of await fs.promises.readdir(dir).catch(() => [])) {
+        if (n.startsWith('.')) continue
+        if (JUNK.test(n) || (!playlist && !keep.has(n)))
+            await fs.promises
+                .rm(path.join(dir, n), { recursive: true, force: true })
+                .catch(() => {})
+    }
+}
+
+async function runWithRetry(j, r) {
+    const keep = new Set(
+        (await fs.promises.readdir(j.dir).catch(() => [])).filter(
+            (n) => !n.startsWith('.'),
+        ),
+    )
+    const pct0 = j.pct
+    let best = ''
+    let redo = false
+    if (needCookies.has(j.url) && hasCookies()) j.cookies = true
+    for (let a = 0; a < ATTEMPTS.length; a++) {
+        if (j.cancelled) return
+        const prof = ATTEMPTS[a]
+        await fs.promises.mkdir(j.dir, { recursive: true, mode: 0o700 })
+        if (a || redo) {
+            redo = false
+            await scrub(j.dir, keep, j.playlist)
+            j.pct = pct0
+            j.speed = j.eta = null
+            j.tail.push(
+                '--- retry ' +
+                    (a + 1) +
+                    '/' +
+                    ATTEMPTS.length +
+                    ' (' +
+                    prof.name +
+                    ') ---',
+            )
+        }
+        j.errs = []
+        j.errLine = ''
+        j.phase = 'prep'
+        j.stage = a ? `retrying (${a + 1}/${ATTEMPTS.length})` : 'starting'
+        const run = buildRuns(j, prof)[r]
+        let code
+        try {
+            code = await runOne(j, run)
+        } catch (e) {
+            code = -1
+            j.errs.push(String(e.message || e))
+        }
+        if (j.cancelled) return
+        if (code === 0) return
+        if (j.timedOut)
+            throw new Error(
+                'timed out after ' +
+                    Math.round(CFG.jobTimeout / 60e3) +
+                    ' min, the download was too slow',
+            )
+        if (j.playlist && (await collect(j.dir)).length) return
+        const x = explain(j.errs.join('\n'))
+        if (x.msg && (!best || !x.retry)) best = x.msg
+        warn(
+            `job ${j.id.slice(0, 6)} attempt ${a + 1}/${ATTEMPTS.length} (${prof.name}) failed:`,
+            x.msg || 'exit ' + code,
+        )
+        if (!j.cookies && hasCookies() && NEEDS_LOGIN.test(j.errs.join('\n'))) {
+            j.cookies = true
+            needCookies.add(j.url)
+            redo = true
+            a--
+            continue
+        }
+        if (!x.retry)
+            throw new Error(
+                x.msg +
+                    (j.cookies && NEEDS_LOGIN.test(j.errs.join('\n'))
+                        ? ' (cookies.txt was used, it may be expired)'
+                        : ''),
+            )
+        if (x.loose) j.loose = true
+        if (a + 1 < ATTEMPTS.length) await sleep(1500 * (a + 1))
+    }
+    throw new Error(best || 'download failed (exit unknown), see server log')
+}
+
 async function start(j) {
     running++
     j.status = 'running'
@@ -1097,7 +1338,7 @@ async function start(j) {
         j.infoFile = await rawFor(j)
         if (j.cancelled) return
         j.stage = 'starting'
-        const runs = buildRuns(j)
+        const runs = buildRuns(j, ATTEMPTS[0])
         j.runs = runs.length
         j.slots = runs.reduce((a, r) => a + r.streams, 0)
         j.hints =
@@ -1110,25 +1351,8 @@ async function start(j) {
             j.run = r
             j.slotBase = base
             base += runs[r].streams
-            let code = await runOne(j, runs[r])
-            if (
-                code !== 0 &&
-                j.infoFile &&
-                j.phase === 'prep' &&
-                !j.cancelled
-            ) {
-                j.infoFile = null
-                runs.splice(0, runs.length, ...buildRuns(j))
-                code = await runOne(j, runs[r])
-            }
+            await runWithRetry(j, r)
             if (j.cancelled) return
-            if (code !== 0) {
-                const files = await collect(j.dir)
-                if (!(j.playlist && files.length))
-                    throw new Error(
-                        j.errLine || 'yt-dlp failed (exit ' + code + ')',
-                    )
-            }
         }
         j.files = await collect(j.dir)
         if (!j.files.length)
@@ -1198,6 +1422,10 @@ function createJob(u, o) {
         stageN: 0,
         error: null,
         errLine: '',
+        errs: [],
+        cookies: false,
+        loose: false,
+        timedOut: false,
         tail: [],
         files: [],
         inflight: 0,
@@ -1214,7 +1442,7 @@ function createJob(u, o) {
 
 function cancel(j) {
     j.cancelled = true
-    if (j.proc) j.proc.kill('SIGTERM')
+    killTree(j.proc, 'SIGTERM')
     j.stage = 'removed'
     end(j, 'gone')
     rmDir(j)
@@ -1272,7 +1500,8 @@ setInterval(() => {
             j.status === 'running' &&
             now - j.startedAt > CFG.jobTimeout
         ) {
-            if (j.proc) j.proc.kill('SIGKILL')
+            j.timedOut = true
+            killTree(j.proc, 'SIGKILL')
         } else if (j.endedAt && now - j.endedAt > 10 * 60e3) jobs.delete(j.id)
     }
 }, 2000).unref()
@@ -1684,7 +1913,7 @@ server.listen(CFG.port, CFG.host, () => {
 })
 
 function shutdown() {
-    for (const j of jobs.values()) if (j.proc) j.proc.kill('SIGTERM')
+    for (const j of jobs.values()) killTree(j.proc, 'SIGTERM')
     try {
         fs.rmSync(CFG.work, {
             recursive: true,
@@ -1693,5 +1922,7 @@ function shutdown() {
     } catch {}
     process.exit(0)
 }
+process.on('uncaughtException', (e) => warn('uncaught:', e && e.stack))
+process.on('unhandledRejection', (e) => warn('unhandled:', e && e.stack))
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
