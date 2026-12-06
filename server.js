@@ -408,6 +408,8 @@ function shape(j, u) {
     return {
         ...base,
         kind: 'video',
+        id: j.id || null,
+        date: j.upload_date || null,
         title: j.title,
         uploader: j.uploader || j.channel || null,
         duration: j.duration || null,
@@ -471,13 +473,7 @@ function parseOpts(b) {
                 ],
                 'mp3',
             ),
-        aq:
-            {
-                best: '0',
-                good: '2',
-                medium: '5',
-                small: '9',
-            }[b.aq] || '0',
+        aq: pick(b.aq, ['best', 'good', 'medium', 'small'], 'best'),
         track: pick(b.track, ['m4a', 'opus', 'any'], 'm4a'),
         abr: pick(b.abr, ['best', 'std', 'low'], 'best'),
         alang: /^[a-z]{2,3}$/.test(b.alang || '') ? b.alang : '',
@@ -485,6 +481,8 @@ function parseOpts(b) {
             .map(Number)
             .filter((x) => isFinite(x) && x > 0 && x < 5e11),
         name: cleanName(b.name),
+        lower: !!b.lower,
+        space: pick(b.space, ['_', '-'], ''),
         playlist: !!b.playlist,
         thumb: !!b.thumb,
         meta: b.meta !== false,
@@ -506,20 +504,43 @@ const DL_T =
     'download:@@D|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.playlist_index)s|%(info.n_entries)s'
 const PP_T = 'postprocess:@@P|%(progress.postprocessor)s|%(progress.status)s'
 
-const VORBIS_Q = { 0: 8, 2: 6, 5: 4, 9: 2 }
-function audioSel(o, codec = true) {
-    const c = !codec
-        ? ''
-        : o.track === 'm4a'
-          ? '[ext=m4a]'
-          : o.track === 'opus'
-            ? '[acodec=opus]'
-            : ''
+const LOSSY_KBPS = { best: 256, good: 192, medium: 128, small: 64 }
+const kbpsOf = (o) =>
+    o.afmt === 'mp3' && o.aq === 'best' ? 320 : LOSSY_KBPS[o.aq] || 256
+const COPY_EXT = { m4a: '[ext=m4a]', aac: '[ext=m4a]', opus: '[acodec=opus]' }
+const COPY_CAP = { best: 0, good: 160, medium: 100, small: 60 }
+const TRACK_EXT = { m4a: '[ext=m4a]', opus: '[acodec=opus]', any: '' }
+const ABR_CAP = { best: 0, std: 140, low: 80 }
+function audioSel(o, c = '', cap = 0) {
     const l = o.alang ? `[language^=${o.alang}]` : ''
-    const r = { std: '[abr<=140]', low: '[abr<=80]' }[o.abr] || ''
+    const r = cap ? `[abr<=${cap}]` : ''
     const chain = [`ba${c}${l}${r}`, `ba${l}${r}`, `ba${c}${l}`, `ba${l}`, 'ba']
     const u = [...new Set(chain)]
     return u.length > 1 ? `(${u.join('/')})` : u[0]
+}
+
+const NAME_TOK = {
+    title: () => '%(title)s',
+    uploader: () => '%(uploader,channel|unknown)s',
+    channel: () => '%(channel,uploader|unknown)s',
+    id: () => '%(id)s',
+    date: () => '%(upload_date|)s',
+    res: () => '%(height&{}p|)s',
+    index: (pl) => (pl ? '%(playlist_index)03d' : ''),
+}
+function nameTemplate(o, pl) {
+    let t = o.name
+    if (t && !/\{(title|uploader|channel|id)\}/.test(t)) {
+        const lit = t.replace(/\{[a-z]+\}/g, '').replace(/[\s._-]/g, '')
+        if (!lit) t += ' {id}'
+    }
+    const expand = (x) =>
+        x.replace(/\{([a-z]+)\}/g, (m, k) =>
+            NAME_TOK[k] ? NAME_TOK[k](pl) : m,
+        )
+    const base = t ? expand(t) : '%(title)s'
+    if (pl && !/\{index\}/.test(t)) return '%(playlist_index)03d - ' + base
+    return base.trim() || '%(title)s'
 }
 
 function buildRuns(j) {
@@ -549,9 +570,7 @@ function buildRuns(j) {
     if (o.sb.length) ex.push('--sponsorblock-remove', o.sb.join(','))
     if ((o.from || o.to) && !pl)
         ex.push('--download-sections', `*${o.from || '0'}-${o.to || 'inf'}`)
-    const nameBase = pl
-        ? '%(playlist_index)03d - %(title)s'
-        : o.name || '%(title)s'
+    const nameBase = nameTemplate(o, pl)
     const out = (suffix) => ['-o', `${dir}/${nameBase}${suffix}.%(ext)s`]
     const end = j.infoFile ? [] : ['--', j.url]
     const thumb = ['--embed-thumbnail', '--convert-thumbnails', 'jpg']
@@ -563,21 +582,15 @@ function buildRuns(j) {
           ? [`${v}[vcodec^=vp09]`, `${v}[vcodec^=av01]`]
           : [v]
     const vc = vcs.length > 1 ? `(${vcs.join('/')})` : vcs[0]
-    const ba = audioSel(o)
+    const ba = audioSel(o, TRACK_EXT[o.track], ABR_CAP[o.abr])
     const cap = o.res ? `b[height<=${o.res}]` : 'b'
     const vOnlyFmt = `${vcs.join('/')}/${v}/bv*/${cap}`
     const merge = `${o.container}/mkv`
 
     if (o.mode === 'audio') {
         const lossless = ['flac', 'wav', 'alac', 'best'].includes(o.afmt)
-        const qArgs = lossless
-            ? []
-            : o.afmt === 'vorbis'
-              ? [
-                    '--postprocessor-args',
-                    `ExtractAudio:-q:a ${VORBIS_Q[o.aq] ?? 8}`,
-                ]
-              : ['--audio-quality', o.aq]
+        const copy = COPY_EXT[o.afmt] || ''
+        const sel = audioSel(o, copy, copy ? COPY_CAP[o.aq] : 0)
         return [
             {
                 streams: 1,
@@ -585,11 +598,11 @@ function buildRuns(j) {
                     ...common,
                     ...ex,
                     '-f',
-                    `${audioSel(o, false)}/b`,
+                    `${sel}/b`,
                     '-x',
                     '--audio-format',
                     o.afmt,
-                    ...qArgs,
+                    ...(lossless ? [] : ['--audio-quality', String(kbpsOf(o))]),
                     ...(o.thumb && o.afmt !== 'wav' ? thumb : []),
                     ...out(''),
                     ...end,
@@ -663,12 +676,15 @@ function buildRuns(j) {
                 ...common,
                 ...ex,
                 '-f',
-                `${audioSel(o)}/ba/b`,
+                `${ba}/ba/b`,
                 '-x',
                 '--audio-format',
-                o.track === 'opus' ? 'opus' : 'm4a',
-                '--audio-quality',
-                '0',
+                o.track === 'opus'
+                    ? 'opus'
+                    : o.track === 'any'
+                      ? 'best'
+                      : 'm4a',
+                ...(o.track === 'any' ? [] : ['--audio-quality', '256']),
                 ...out('_audio'),
                 ...end,
             ],
@@ -830,6 +846,27 @@ async function collect(dir) {
     return files
 }
 
+async function restyle(j) {
+    const { lower, space } = j.o
+    if (!lower && !space) return
+    for (const f of j.files) {
+        const ext = path.extname(f.name)
+        let stem = f.name.slice(0, f.name.length - ext.length)
+        if (space) stem = stem.replace(/\s+/g, space)
+        if (lower) stem = stem.toLowerCase()
+        const next = stem + ext
+        if (!stem || next === f.name) continue
+        try {
+            if (fs.existsSync(path.join(j.dir, next))) continue
+            await fs.promises.rename(
+                path.join(j.dir, f.name),
+                path.join(j.dir, next),
+            )
+            f.name = next
+        } catch {}
+    }
+}
+
 const rmDir = (j) => fs.rm(j.dir, { recursive: true, force: true }, () => {})
 const end = (j, status) => {
     j.status = status
@@ -882,6 +919,7 @@ async function start(j) {
         j.files = await collect(j.dir)
         if (!j.files.length)
             throw new Error('finished but no file was produced')
+        await restyle(j)
         j.pct = 100
         j.phase = 'done'
         j.stage = 'ready'

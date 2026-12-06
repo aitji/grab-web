@@ -170,14 +170,18 @@
                             ></label
                         >
                         <label class="chip"
-                            ><input type="radio" name="afmt" value="alac" /><span
-                                >alac</span
-                            ></label
+                            ><input
+                                type="radio"
+                                name="afmt"
+                                value="alac"
+                            /><span>alac</span></label
                         >
                         <label class="chip"
-                            ><input type="radio" name="afmt" value="best" /><span
-                                >original</span
-                            ></label
+                            ><input
+                                type="radio"
+                                name="afmt"
+                                value="best"
+                            /><span>original</span></label
                         >
                     </div>
                 </div>
@@ -211,6 +215,7 @@
                             ></label
                         >
                     </div>
+                    <p class="hint" id="aq-hint" hidden></p>
                 </div>
 
                 <div class="field" data-for="av split">
@@ -265,7 +270,12 @@
                     </div>
                 </div>
 
-                <div class="field" id="lang-wrap" data-for="av audio split" hidden>
+                <div
+                    class="field"
+                    id="lang-wrap"
+                    data-for="av audio split"
+                    hidden
+                >
                     <span class="field-label">audio language</span>
                     <div class="chips" id="lang-chips"></div>
                 </div>
@@ -282,25 +292,54 @@
                     >
                 </div>
 
+                <div class="field" id="name-wrap">
+                    <label class="field-label" for="name"
+                        >filename
+                        <i class="faint">(blank = video title)</i></label
+                    >
+                    <input
+                        id="name"
+                        name="name"
+                        type="text"
+                        placeholder="{title}"
+                        autocomplete="off"
+                        autocapitalize="off"
+                        spellcheck="false"
+                        maxlength="150"
+                    />
+                    <div class="chips" id="name-presets"></div>
+                    <div class="chips" id="name-tokens"></div>
+                    <div class="chips">
+                        <label class="chip"
+                            ><input type="checkbox" name="lower" /><span
+                                >lowercase</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="space"
+                                value=""
+                                checked
+                            /><span>keep spaces</span></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="space" value="_" /><span
+                                >space → _</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="space" value="-" /><span
+                                >space → -</span
+                            ></label
+                        >
+                    </div>
+                    <p class="hint mono" id="name-prev" hidden></p>
+                </div>
+
                 <details class="more">
                     <summary class="mono">more options</summary>
                     <div class="more-body">
-                        <div class="field">
-                            <label class="field-label" for="name"
-                                >filename
-                                <i class="faint"
-                                    >(blank = video title)</i
-                                ></label
-                            >
-                            <input
-                                id="name"
-                                name="name"
-                                type="text"
-                                placeholder="no extension"
-                                autocomplete="off"
-                                maxlength="150"
-                            />
-                        </div>
                         <div class="field">
                             <span class="field-label"
                                 >trim

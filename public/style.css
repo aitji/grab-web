@@ -436,6 +436,38 @@ input[type='url']:focus {
     color: var(--accent-hi);
     font-weight: 500;
 }
+
+.est small {
+    display: block;
+    margin-top: 0.25rem;
+    font-size: 0.72rem;
+    color: var(--text-faint);
+}
+.tok {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    background: transparent;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-sm);
+    padding: 0.3rem 0.6rem;
+    cursor: pointer;
+    transition:
+        border-color var(--transition),
+        color var(--transition);
+}
+.tok:hover {
+    border-color: var(--accent-line);
+    color: var(--accent-hi);
+}
+.tok:focus-visible {
+    outline: 2px solid var(--accent-hi);
+    outline-offset: 2px;
+}
+#name-prev {
+    overflow-wrap: anywhere;
+}
+
 @media (max-width: 580px) {
     .check input {
         border-radius: 0;

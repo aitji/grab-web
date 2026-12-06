@@ -112,6 +112,10 @@
         if (flag('h264')) {
             const a = c.filter((f) => f.c.startsWith('avc1'))
             if (a.length) c = a
+        } else if (val('container') === 'webm') {
+            const vp = c.filter((f) => f.c.startsWith('vp09')),
+                av = c.filter((f) => f.c.startsWith('av01'))
+            c = vp.length ? vp : av.length ? av : c
         }
         if (!c.length) return null
         const top = Math.max(...c.map((f) => f.h))
@@ -123,24 +127,36 @@
                         (VRANK[b.c.slice(0, 4)] ?? 9) || b.s - a.s,
             )[0]
     }
-    function pickAudio() {
-        const t = val('container') === 'webm' ? 'opus' : val('track'),
-            want = t === 'm4a' ? 'mp4a' : t === 'opus' ? 'opus' : ''
+
+    const ARANK = { opus: 0, vorbis: 1, mp4a: 2, aac: 2, mp3: 3 }
+    const COPY_CODEC = { m4a: 'mp4a', aac: 'mp4a', opus: 'opus' }
+    const COPY_CAP = { best: 0, good: 160, medium: 100, small: 60 }
+    const ABR_CAP = { best: 0, std: 140, low: 80 }
+    const LOSSY_KBPS = { best: 256, good: 192, medium: 128, small: 64 }
+    const kbpsOf = (fmt, aq) =>
+        fmt === 'mp3' && aq === 'best' ? 320 : LOSSY_KBPS[aq] || 256
+
+    function pickAudio(want, cap) {
         let all = info.af.slice()
         const lang = val('alang')
         if (lang) {
             const x = all.filter((f) => f.l === lang)
             if (x.length) all = x
         }
-        const cap = { std: 140, low: 80 }[val('abr')]
-        if (cap) {
-            const x = all.filter((f) => f.b && f.b <= cap)
-            if (x.length) all = x
-        }
-        all.sort((a, b) => b.s - a.s)
-        return all.find((f) => want && f.c.startsWith(want)) || all[0] || null
+        const byCodec = (l) =>
+            want ? l.filter((f) => f.c.startsWith(want)) : l
+        const byCap = (l) => (cap ? l.filter((f) => f.b && f.b <= cap) : l)
+        const pool =
+            [byCap(byCodec(all)), byCap(all), byCodec(all), all].find(
+                (x) => x.length,
+            ) || []
+        pool.sort(
+            (a, b) =>
+                (ARANK[a.c] ?? 9) - (ARANK[b.c] ?? 9) || b.b - a.b || b.s - a.s,
+        )
+        const f = pool[0] || null
+        return { f, missed: !!(cap && f && !(f.b && f.b <= cap)) }
     }
-    const KBPS = { best: 245, good: 190, medium: 130, small: 65 }
     const GUESS_V = {
         4320: 20000,
         2160: 12000,
@@ -164,6 +180,7 @@
         const kbps = isVideo ? guessV(f ? f.h : 720) : 128
         return { n: kbps * 125 * span, guess: true }
     }
+    const aLabel = (f) => f.c + (f.b ? ' ' + Math.round(f.b) + 'k' : '')
     function estimate() {
         if (
             !info ||
@@ -180,51 +197,187 @@
             1,
             Math.min(to || dur, dur) - Math.min(from, dur - 1),
         )
-        const parts = []
+        const parts = [],
+            detail = [],
+            notes = []
         let guess = false
-        const add = (r) => {
-            parts.push(r.n)
-            if (r.guess) guess = true
+        const add = (n, g, d) => {
+            parts.push(n)
+            if (g) guess = true
+            if (d) detail.push(d)
         }
+        const addStream = (f, isVideo, d) => {
+            const r = sizeFor(f, span, dur, isVideo)
+            add(r.n, r.guess, d)
+        }
+
         if (mode === 'audio') {
-            const f = val('afmt'),
-                a = pickAudio()
-            if (f === 'wav') add({ n: span * 176400, guess: false })
-            else if (f === 'flac') add({ n: span * 118750, guess: false })
-            else if (
-                a &&
-                a.s &&
-                ((f === 'm4a' && a.c.startsWith('mp4a')) ||
-                    (f === 'opus' && a.c === 'opus') ||
-                    f === 'best')
-            )
-                add({ n: a.s * (span / dur), guess: false })
-            else
-                add({
-                    n: span * (KBPS[val('aq')] || 245) * 125,
-                    guess: true,
-                })
+            const fmt = val('afmt'),
+                aq = val('aq'),
+                k = kbpsOf(fmt, aq),
+                copy = COPY_CODEC[fmt]
+            if (copy) {
+                const { f, missed } = pickAudio(copy, COPY_CAP[aq])
+                if (f && f.c.startsWith(copy)) {
+                    addStream(f, false, aLabel(f) + ', no re-encode')
+                    if (missed)
+                        notes.push('no lower bitrate stream on this video')
+                } else add(span * k * 125, true, `re-encoded at ${k}k`)
+            } else if (fmt === 'best') {
+                const { f } = pickAudio('', 0)
+                addStream(f, false, f ? aLabel(f) + ', original' : 'original')
+            } else if (fmt === 'mp3' || fmt === 'ogg') {
+                add(span * k * 125, false, `${fmt} ${k}k`)
+            } else {
+                const { f } = pickAudio('', 0)
+                const rate = f && f.c === 'opus' ? 192000 : 176400
+                const ratio = { wav: 1, flac: 0.6, alac: 0.62 }[fmt] || 1
+                add(
+                    span * rate * ratio,
+                    fmt !== 'wav' || !f,
+                    fmt === 'wav' ? 'uncompressed' : 'lossless, varies by song',
+                )
+            }
         } else {
             const v = pickVideo()
-            add(sizeFor(v || { h: +val('res') || 1080 }, span, dur, true))
-            if (mode === 'av' || mode === 'split')
-                add(sizeFor(pickAudio(), span, dur, false))
+            if (v) addStream(v, true, `${v.h}p ${v.c}`)
+            else
+                addStream(
+                    { h: +val('res') || 1080 },
+                    true,
+                    'video (size unknown)',
+                )
+            if (mode === 'av' || mode === 'split') {
+                const track =
+                    val('container') === 'webm' ? 'opus' : val('track')
+                const want = { m4a: 'mp4a', opus: 'opus' }[track] || ''
+                const abr = val('abr')
+                const { f, missed } = pickAudio(want, ABR_CAP[abr])
+                if (f) addStream(f, false, aLabel(f))
+                else add(span * 128 * 125, true, 'audio (size unknown)')
+                if (missed && abr !== 'best')
+                    notes.push('no lower bitrate audio on this video')
+            }
         }
-        parts.guess = guess
-        return parts
+        if (flag('sponsor'))
+            notes.push('sponsorblock cuts will make it a bit smaller')
+        return { parts, guess, detail, notes }
     }
     function updateEst() {
-        const p = estimate()
-        $('#est').hidden = !p
-        if (!p) return
+        const e = estimate()
+        $('#est').hidden = !e
+        if (!e) return
+        const p = e.parts
         const total = p.reduce((a, b) => a + b, 0)
+        const lines = [e.detail.join(' + '), ...e.notes].filter(Boolean)
         $('#est').replaceChildren(
-            p.guess ? 'roughly ' : 'about ',
+            e.guess ? 'roughly ' : 'about ',
             h('b', null, bytes(total)),
             p.length > 1 && val('mode') === 'split'
                 ? ` (${bytes(p[0])} + ${bytes(p[1])})`
                 : '',
+            ...lines.map((t) => h('small', null, t)),
         )
+    }
+
+    const NAME_PRESETS = [
+        ['title', ''],
+        ['uploader - title', '{uploader} - {title}'],
+        ['title [id]', '{title} [{id}]'],
+        ['date title', '{date} {title}'],
+        ['title (res)', '{title} ({res})'],
+    ]
+    const NAME_TOKENS = ['title', 'uploader', 'id', 'date', 'res', 'index']
+    const AUDIO_EXT = { ogg: 'ogg', alac: 'm4a', aac: 'aac' }
+    function fire(e) {
+        e.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    function buildNameUi() {
+        const box = $('#name')
+        $('#name-presets').replaceChildren(
+            ...NAME_PRESETS.map(([label, tpl]) =>
+                h(
+                    'button',
+                    {
+                        class: 'tok',
+                        type: 'button',
+                        onclick: () => {
+                            box.value = tpl
+                            fire(box)
+                        },
+                    },
+                    label,
+                ),
+            ),
+        )
+        $('#name-tokens').replaceChildren(
+            ...NAME_TOKENS.map((t) =>
+                h(
+                    'button',
+                    {
+                        class: 'tok',
+                        type: 'button',
+                        onclick: () => {
+                            const a = box.selectionStart ?? box.value.length,
+                                b = box.selectionEnd ?? a
+                            box.setRangeText(`{${t}}`, a, b, 'end')
+                            box.focus()
+                            fire(box)
+                        },
+                    },
+                    `{${t}}`,
+                ),
+            ),
+        )
+    }
+    function updateName() {
+        const out = $('#name-prev'),
+            src = info || peekInfo
+        out.hidden = !src
+        if (!src) return
+        const mode = val('mode'),
+            tpl = txt('name')
+        const pl =
+            (el.pl.checked && !el.plWrap.hidden) || !!(info && info.listOnly)
+        const v =
+            info && info.kind === 'video' && mode !== 'audio'
+                ? pickVideo()
+                : null
+        const vals = {
+            title: src.title || 'untitled',
+            uploader: src.uploader || 'unknown',
+            channel: src.uploader || 'unknown',
+            id: (info && info.id) || '',
+            date: (info && info.date) || '',
+            res: v ? v.h + 'p' : '',
+            index: pl ? '001' : '',
+        }
+        let base = (tpl || '{title}').replace(/\{([a-z]+)\}/g, (m, k) =>
+            k in vals ? vals[k] : m,
+        )
+        if (pl && !/\{index\}/.test(tpl)) base = '001 - ' + base
+        base = base.replace(/[\x00-\x1f\x7f/\\]/g, '_').trim() || 'untitled'
+        if (val('space')) base = base.replace(/\s+/g, val('space'))
+        if (flag('lower')) base = base.toLowerCase()
+        const aExt = () => {
+            const f = info && info.kind === 'video' ? pickAudio('', 0).f : null
+            return f && f.c === 'opus' ? 'opus' : 'm4a'
+        }
+        const fmt = val('afmt'),
+            ct = val('container')
+        let names
+        if (mode === 'audio')
+            names = [
+                base + '.' + (fmt === 'best' ? aExt() : AUDIO_EXT[fmt] || fmt),
+            ]
+        else if (mode === 'split') {
+            const t = ct === 'webm' ? 'opus' : val('track')
+            names = [
+                `${base}_video.${ct}`,
+                `${base}_audio.${t === 'opus' ? 'opus' : t === 'any' ? aExt() : 'm4a'}`,
+            ]
+        } else names = [`${base}.${ct}`]
+        out.replaceChildren('→ ', names.join('  +  '))
     }
 
     function sync() {
@@ -238,10 +391,23 @@
         const lossless = ['flac', 'wav', 'alac', 'best'].includes(val('afmt'))
         $('#aq-wrap').hidden = mode !== 'audio' || lossless
         $('#sb-wrap').hidden = !flag('sponsor')
+        const copy = COPY_CODEC[val('afmt')],
+            fmt = val('afmt')
+        $$('input[name="aq"]').forEach((i) => {
+            i.nextElementSibling.textContent = copy
+                ? i.value
+                : `${i.value} · ${kbpsOf(fmt, i.value)}k`
+        })
+        $('#aq-hint').hidden = !copy
+        if (copy)
+            $('#aq-hint').textContent =
+                `${fmt} is copied from the original stream, no re-encode. quality picks the closest stream the site offers.`
         saveOpts()
         updateEst()
+        updateName()
     }
     const OPT_RADIOS = [
+        'space',
         'mode',
         'container',
         'afmt',
@@ -250,10 +416,10 @@
         'abr',
         'res',
     ]
-    const OPT_BOOLS = ['h264', 'meta', 'thumb', 'sponsor', 'subs']
+    const OPT_BOOLS = ['h264', 'meta', 'thumb', 'sponsor', 'subs', 'lower']
     const sbList = () => $$('input[name="sb"]:checked').map((e) => e.value)
     function saveOpts() {
-        const o = { langs: txt('langs'), sb: sbList() }
+        const o = { langs: txt('langs'), name: txt('name'), sb: sbList() }
         OPT_RADIOS.forEach((n) => (o[n] = val(n)))
         OPT_BOOLS.forEach((n) => (o[n] = flag(n)))
         store.set('grab.opts', o)
@@ -269,6 +435,7 @@
             if (n in o) $(`input[name="${n}"]`).checked = !!o[n]
         })
         if (o.langs) $('input[name="langs"]').value = o.langs
+        if (o.name) $('input[name="name"]').value = o.name
         if (Array.isArray(o.sb))
             $$('input[name="sb"]').forEach((e) => {
                 e.checked = o.sb.includes(e.value)
@@ -354,6 +521,7 @@
 
     function showPeek(p) {
         peekInfo = p
+        updateName()
         const t0 = Date.now()
         const load = h('div', { class: 'pv-load' }, 'loading formats...')
         clearInterval(loadTimer)
@@ -461,6 +629,7 @@
         buildRes(i.kind === 'video' ? i.heights : null)
         buildLang(i.kind === 'video' ? i.langs : [])
         updateEst()
+        updateName()
         if (i.live)
             say('this looks like a live stream, it may not finish', false)
     }
@@ -896,10 +1065,12 @@
             abr: val('abr'),
             alang: val('alang'),
             est: (() => {
-                const p = estimate()
-                return p ? Array.from(p).map(Math.round) : []
+                const e = estimate()
+                return e ? e.parts.map(Math.round) : []
             })(),
             name: txt('name'),
+            lower: flag('lower'),
+            space: val('space'),
             from: txt('from'),
             to: txt('to'),
             meta: flag('meta'),
@@ -976,15 +1147,18 @@
             say('')
             buildRes(null)
             updateEst()
+            updateName()
         }
     })
     $('#panel').addEventListener('change', sync)
     $('#panel').addEventListener('input', (e) => {
-        if (e.target.name === 'langs') saveOpts()
+        if (e.target.name === 'langs' || e.target.name === 'name') saveOpts()
         updateEst()
+        updateName()
     })
 
     restoreOpts()
+    buildNameUi()
     buildRes(null)
     sync()
     for (const m of store.get('grab.jobs', [])) addJob(m, false)
