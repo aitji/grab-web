@@ -102,7 +102,18 @@
                                 value="mkv"
                             /><span>mkv</span></label
                         >
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="container"
+                                value="webm"
+                            /><span>webm</span></label
+                        >
                     </div>
+                    <p class="hint" id="webm-hint" hidden>
+                        webm holds vp9 / av1 + opus only. if the source can't
+                        fit, merge falls back to mkv.
+                    </p>
                     <label class="check"
                         ><input type="checkbox" name="h264" /><span
                             >h.264 only
@@ -151,6 +162,21 @@
                         <label class="chip"
                             ><input type="radio" name="afmt" value="ogg" /><span
                                 >ogg</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="afmt" value="aac" /><span
+                                >aac</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="afmt" value="alac" /><span
+                                >alac</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="afmt" value="best" /><span
+                                >original</span
                             ></label
                         >
                     </div>
@@ -213,6 +239,35 @@
                             /><span>whatever's best</span></label
                         >
                     </div>
+                </div>
+
+                <div class="field" data-for="av split">
+                    <span class="field-label">audio bitrate</span>
+                    <div class="chips">
+                        <label class="chip"
+                            ><input
+                                type="radio"
+                                name="abr"
+                                value="best"
+                                checked
+                            /><span>best</span></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="abr" value="std" /><span
+                                >standard ~128k</span
+                            ></label
+                        >
+                        <label class="chip"
+                            ><input type="radio" name="abr" value="low" /><span
+                                >data saver ~64k</span
+                            ></label
+                        >
+                    </div>
+                </div>
+
+                <div class="field" id="lang-wrap" data-for="av audio split" hidden>
+                    <span class="field-label">audio language</span>
+                    <div class="chips" id="lang-chips"></div>
                 </div>
 
                 <div class="field" id="pl-wrap" hidden>

@@ -17,14 +17,16 @@ const CFG = {
     cookies: env.COOKIES_FILE || path.join(os.homedir(), 'cookies.txt'),
     client: env.PLAYER_CLIENT || 'web_embedded',
     token: env.TOKEN || '',
-    anySite: env.ANY_SITE || '1' === '1',
-    anyIp: env.ALLOW_ANY_IP || '1' === '1',
+    anySite: (env.ANY_SITE ?? '1') === '1',
+    anyIp: (env.ALLOW_ANY_IP ?? '1') === '1',
     concurrent: +env.MAX_CONCURRENT || 2,
     maxLive: +env.MAX_JOBS || 25,
     maxPlaylist: +env.MAX_PLAYLIST || 50,
     ttl: (+env.TTL_MIN || 15) * 60e3,
     grace: (+env.GRACE_SEC || 90) * 1e3,
     jobTimeout: (+env.JOB_TIMEOUT_MIN || 90) * 60e3,
+    infoTtl: (+env.INFO_TTL_MIN || 10) * 60e3,
+    maxSse: +env.MAX_SSE || 20,
 }
 
 const say = (...a) => console.log(' ', ...a)
@@ -64,6 +66,7 @@ const MIME = {
     '.m4a': 'audio/mp4',
     '.mp3': 'audio/mpeg',
     '.opus': 'audio/ogg',
+    '.aac': 'audio/aac',
     '.ogg': 'audio/ogg',
     '.flac': 'audio/flac',
     '.wav': 'audio/wav',
@@ -153,10 +156,23 @@ function parseUrl(raw) {
         u.searchParams.has('v') ||
         (/(^|\.)youtu\.be$/i.test(u.hostname) && u.pathname.length > 1) ||
         /^\/(shorts|live|embed)\//.test(u.pathname)
+    let yt = null
+    if (YT_HOST.test(u.hostname)) {
+        const m = /^\/(?:shorts|live|embed|v)\/([\w-]{11})/.exec(u.pathname)
+        yt =
+            u.searchParams.get('v') ||
+            (/(^|\.)youtu\.be$/i.test(u.hostname)
+                ? u.pathname.slice(1).split('/')[0]
+                : '') ||
+            (m && m[1]) ||
+            null
+        if (yt && !/^[\w-]{11}$/.test(yt)) yt = null
+    }
     return {
         href: u.href,
         hasList,
         listOnly: hasList && !hasVideo,
+        yt,
     }
 }
 
@@ -187,6 +203,15 @@ function baseArgs(dir) {
     )
     return a
 }
+
+const keyOf = (href, playlist) => href + '|' + (playlist ? 1 : 0)
+const rawFile = (key) =>
+    path.join(
+        CFG.work,
+        'raw-' +
+            crypto.createHash('sha1').update(key).digest('hex').slice(0, 16) +
+            '.json',
+    )
 
 function info(u, playlist) {
     return new Promise((ok, no) => {
@@ -220,35 +245,103 @@ function info(u, playlist) {
         })
         p.on('close', (code) => {
             clearTimeout(t)
-            fs.rm(
-                dir,
-                {
-                    recursive: true,
-                    force: true,
-                },
-                () => {},
-            )
+            fs.rm(dir, { recursive: true, force: true }, () => {})
             if (code !== 0)
                 return no(
                     new Error(lastError(err) || 'could not read that link'),
                 )
+            let v
             try {
-                ok(shape(JSON.parse(out), u))
+                v = shape(JSON.parse(out), u)
             } catch {
-                no(new Error('unexpected yt-dlp output'))
+                return no(new Error('unexpected yt-dlp output'))
             }
+            if (v.kind !== 'video') return ok({ v, raw: null })
+            const f = rawFile(keyOf(u.href, playlist))
+            fs.writeFile(f, out, (e) => ok({ v, raw: e ? null : f }))
         })
     })
 }
+
 const infoCache = new Map()
-async function cachedInfo(u, playlist) {
-    const key = u.href + '|' + (playlist ? 1 : 0)
+const flights = new Map()
+const dropRaw = (e) => e && e.raw && fs.rm(e.raw, { force: true }, () => {})
+function putInfo(key, r) {
+    dropRaw(infoCache.get(key))
+    infoCache.delete(key)
+    infoCache.set(key, { t: Date.now(), v: r.v, raw: r.raw })
+    while (infoCache.size > 30) {
+        const k = infoCache.keys().next().value
+        dropRaw(infoCache.get(k))
+        infoCache.delete(k)
+    }
+}
+function cachedInfo(u, playlist) {
+    const key = keyOf(u.href, playlist)
     const hit = infoCache.get(key)
-    if (hit && Date.now() - hit.t < 600e3) return hit.v
-    const v = await info(u, playlist)
-    infoCache.set(key, { t: Date.now(), v })
-    if (infoCache.size > 60) infoCache.delete(infoCache.keys().next().value)
+    if (hit && Date.now() - hit.t < CFG.infoTtl) return Promise.resolve(hit.v)
+    let f = flights.get(key)
+    if (!f) {
+        f = info(u, playlist)
+            .then((r) => {
+                putInfo(key, r)
+                return r.v
+            })
+            .finally(() => flights.delete(key))
+        flights.set(key, f)
+    }
+    return f
+}
+
+const peekCache = new Map()
+async function peek(u) {
+    if (!u.yt || typeof fetch !== 'function') return null
+    const hit = peekCache.get(u.yt)
+    if (hit && Date.now() - hit.t < 3600e3) return hit.v
+    let v = null
+    try {
+        const r = await fetch(
+            'https://www.youtube.com/oembed?format=json&url=' +
+                encodeURIComponent('https://www.youtube.com/watch?v=' + u.yt),
+            { signal: AbortSignal.timeout(5000) },
+        )
+        if (r.ok) {
+            const j = await r.json()
+            v = {
+                title: j.title || null,
+                uploader: j.author_name || null,
+                thumbnail: `https://i.ytimg.com/vi/${u.yt}/mqdefault.jpg`,
+            }
+        }
+    } catch {}
+    peekCache.set(u.yt, { t: Date.now(), v })
+    if (peekCache.size > 200) peekCache.delete(peekCache.keys().next().value)
     return v
+}
+
+async function rawFor(j) {
+    if (j.playlist) return null
+    const key = keyOf(j.url, false)
+    let hit = infoCache.get(key)
+    if (!(hit && hit.raw && Date.now() - hit.t < CFG.infoTtl)) {
+        const f = flights.get(key)
+        if (!f) return null
+        j.stage = 'reading video page'
+        try {
+            await f
+        } catch {
+            return null
+        }
+        hit = infoCache.get(key)
+    }
+    if (!hit || !hit.raw) return null
+    const dst = path.join(j.dir, '.info.json')
+    try {
+        await fs.promises.copyFile(hit.raw, dst)
+        return dst
+    } catch {
+        return null
+    }
 }
 const thumbOf = (e) =>
     (e &&
@@ -288,6 +381,9 @@ function shape(j, u) {
             a: codecOf(f.acodec),
             s: sizeOf(f),
             b: f.tbr || f.vbr || f.abr || 0,
+            l: String(f.language || '')
+                .split(/[-_]/)[0]
+                .toLowerCase(),
         }))
     const heights = [
         ...new Set(all.filter((f) => f.v && f.h).map((f) => f.h)),
@@ -306,7 +402,9 @@ function shape(j, u) {
             c: f.a,
             s: f.s,
             b: f.b,
+            l: f.l,
         }))
+    const langs = [...new Set(af.map((f) => f.l).filter(Boolean))]
     return {
         ...base,
         kind: 'video',
@@ -317,6 +415,7 @@ function shape(j, u) {
         heights,
         vf,
         af,
+        langs: langs.length > 1 ? langs : [],
         live: !!j.is_live,
     }
 }
@@ -351,9 +450,27 @@ function parseOpts(b) {
     const o = {
         mode: pick(b.mode, ['av', 'audio', 'video', 'split'], 'av'),
         res: RES.includes(+b.res) ? +b.res : 0,
-        container: pick(b.container, ['mp4', 'mkv'], 'mp4'),
+        container: pick(b.container, ['mp4', 'mkv', 'webm'], 'mp4'),
         h264: !!b.h264,
-        afmt: pick(b.afmt, ['mp3', 'm4a', 'opus', 'flac', 'wav', 'ogg'], 'mp3'),
+        afmt:
+            {
+                ogg: 'vorbis',
+            }[b.afmt] ||
+            pick(
+                b.afmt,
+                [
+                    'mp3',
+                    'm4a',
+                    'opus',
+                    'aac',
+                    'vorbis',
+                    'flac',
+                    'alac',
+                    'wav',
+                    'best',
+                ],
+                'mp3',
+            ),
         aq:
             {
                 best: '0',
@@ -362,6 +479,11 @@ function parseOpts(b) {
                 small: '9',
             }[b.aq] || '0',
         track: pick(b.track, ['m4a', 'opus', 'any'], 'm4a'),
+        abr: pick(b.abr, ['best', 'std', 'low'], 'best'),
+        alang: /^[a-z]{2,3}$/.test(b.alang || '') ? b.alang : '',
+        est: (Array.isArray(b.est) ? b.est.slice(0, 2) : [])
+            .map(Number)
+            .filter((x) => isFinite(x) && x > 0 && x < 5e11),
         name: cleanName(b.name),
         playlist: !!b.playlist,
         thumb: !!b.thumb,
@@ -376,12 +498,29 @@ function parseOpts(b) {
         from: cleanTime(b.from),
         to: cleanTime(b.to),
     }
+    if (o.container === 'webm') o.track = 'opus'
     return o
 }
 
 const DL_T =
     'download:@@D|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.playlist_index)s|%(info.n_entries)s'
 const PP_T = 'postprocess:@@P|%(progress.postprocessor)s|%(progress.status)s'
+
+const VORBIS_Q = { 0: 8, 2: 6, 5: 4, 9: 2 }
+function audioSel(o, codec = true) {
+    const c = !codec
+        ? ''
+        : o.track === 'm4a'
+          ? '[ext=m4a]'
+          : o.track === 'opus'
+            ? '[acodec=opus]'
+            : ''
+    const l = o.alang ? `[language^=${o.alang}]` : ''
+    const r = { std: '[abr<=140]', low: '[abr<=80]' }[o.abr] || ''
+    const chain = [`ba${c}${l}${r}`, `ba${l}${r}`, `ba${c}${l}`, `ba${l}`, 'ba']
+    const u = [...new Set(chain)]
+    return u.length > 1 ? `(${u.join('/')})` : u[0]
+}
 
 function buildRuns(j) {
     const o = j.o,
@@ -399,6 +538,7 @@ function buildRuns(j) {
         ...(pl
             ? ['--playlist-end', String(CFG.maxPlaylist), '--ignore-errors']
             : []),
+        ...(j.infoFile ? ['--load-info-json', j.infoFile] : []),
         '--progress-template',
         DL_T,
         '--progress-template',
@@ -413,22 +553,31 @@ function buildRuns(j) {
         ? '%(playlist_index)03d - %(title)s'
         : o.name || '%(title)s'
     const out = (suffix) => ['-o', `${dir}/${nameBase}${suffix}.%(ext)s`]
-    const end = ['--', j.url]
+    const end = j.infoFile ? [] : ['--', j.url]
     const thumb = ['--embed-thumbnail', '--convert-thumbnails', 'jpg']
 
     const v = o.res ? `bestvideo[height<=${o.res}]` : 'bestvideo'
-    const vc = o.h264 ? `${v}[vcodec^=avc1]` : v
-    const ba =
-        o.track === 'm4a'
-            ? 'ba[ext=m4a]'
-            : o.track === 'opus'
-              ? 'ba[acodec=opus]'
-              : 'ba'
+    const vcs = o.h264
+        ? [`${v}[vcodec^=avc1]`]
+        : o.container === 'webm'
+          ? [`${v}[vcodec^=vp09]`, `${v}[vcodec^=av01]`]
+          : [v]
+    const vc = vcs.length > 1 ? `(${vcs.join('/')})` : vcs[0]
+    const ba = audioSel(o)
     const cap = o.res ? `b[height<=${o.res}]` : 'b'
-    const vOnlyFmt = `${vc}/${v}/bv*/${cap}`
+    const vOnlyFmt = `${vcs.join('/')}/${v}/bv*/${cap}`
+    const merge = `${o.container}/mkv`
 
     if (o.mode === 'audio') {
-        const lossless = o.afmt === 'flac' || o.afmt === 'wav'
+        const lossless = ['flac', 'wav', 'alac', 'best'].includes(o.afmt)
+        const qArgs = lossless
+            ? []
+            : o.afmt === 'vorbis'
+              ? [
+                    '--postprocessor-args',
+                    `ExtractAudio:-q:a ${VORBIS_Q[o.aq] ?? 8}`,
+                ]
+              : ['--audio-quality', o.aq]
         return [
             {
                 streams: 1,
@@ -436,11 +585,11 @@ function buildRuns(j) {
                     ...common,
                     ...ex,
                     '-f',
-                    'ba/b',
+                    `${audioSel(o, false)}/b`,
                     '-x',
                     '--audio-format',
                     o.afmt,
-                    ...(lossless ? [] : ['--audio-quality', o.aq]),
+                    ...qArgs,
                     ...(o.thumb && o.afmt !== 'wav' ? thumb : []),
                     ...out(''),
                     ...end,
@@ -458,7 +607,7 @@ function buildRuns(j) {
                     '-f',
                     `${vc}+${ba}/${v}+${ba}/${v}+ba/bv*+ba/${cap}`,
                     '--merge-output-format',
-                    o.container,
+                    merge,
                     ...(o.subs
                         ? [
                               '--write-subs',
@@ -514,7 +663,7 @@ function buildRuns(j) {
                 ...common,
                 ...ex,
                 '-f',
-                'ba/b',
+                `${audioSel(o)}/ba/b`,
                 '-x',
                 '--audio-format',
                 o.track === 'opus' ? 'opus' : 'm4a',
@@ -546,6 +695,24 @@ const num = (v) => {
     return v !== 'NA' && v !== 'None' && v !== '' && isFinite(x) ? x : null
 }
 
+const PREP = [
+    [
+        /Solving JS challenge|n.?challenge|player signature/i,
+        'unlocking streams',
+    ],
+    [
+        /\[youtube\].*(Extracting URL|Downloading webpage)/i,
+        'reading video page',
+    ],
+    [/\[youtube\].*Downloading .*(player|API JSON|iframe)/i, 'asking youtube'],
+    [/Downloading (m3u8|mpd|manifest)/i, 'reading streams'],
+    [/\[SponsorBlock\]/i, 'looking up sponsors'],
+    [
+        /^\[info\].*Downloading \d+ format|^\[download\] Destination/i,
+        'starting download',
+    ],
+]
+const DL_SHARE = 96
 function onLine(j, run, line) {
     if (line.startsWith('@@D|')) {
         const [, st, dl, tot, est, spd, eta, idx, n] = line.split('|')
@@ -555,18 +722,42 @@ function onLine(j, run, line) {
             j.stageN = 0
         }
         if (num(n)) j.n = num(n)
+        const fin = st === 'finished'
         const total = num(tot) || num(est),
             d = num(dl)
-        let frac = 0
-        if (st === 'finished') j.stageN++
-        else if (total && d != null) frac = Math.min(1, d / total)
-        const stream = Math.min(0.99, (j.stageN + frac) / run.streams)
-        const itemsN = j.n || 1
-        const overall = ((j.run + (item - 1 + stream) / itemsN) / j.runs) * 100
-        j.pct = Math.max(j.pct, Math.min(99, overall))
-        j.speed = st === 'finished' ? null : num(spd)
-        j.eta = st === 'finished' ? null : num(eta)
+        const slot = j.slotBase + Math.min(j.stageN, run.streams - 1)
+        if (fin) {
+            if (d || total) j.real[slot] = d || total
+            j.stageN = Math.min(j.stageN + 1, run.streams)
+        }
+
+        let frac
+        if (j.hints) {
+            const cur = j.slotBase + j.stageN
+            let done = 0,
+                all = 0
+            for (let k = 0; k < j.slots; k++) {
+                const e = k === cur && total ? total : (j.real[k] ?? j.hints[k])
+                all += e
+                done +=
+                    k < cur
+                        ? e
+                        : k === cur
+                          ? Math.min(fin ? 0 : (d ?? 0), e)
+                          : 0
+            }
+            frac = all ? done / all : 0
+        } else {
+            const f = !fin && total && d != null ? Math.min(1, d / total) : 0
+            const stream = Math.min(0.99, (j.stageN + f) / run.streams)
+            const itemsN = j.n || 1
+            frac = (j.run + (item - 1 + stream) / itemsN) / j.runs
+        }
+        j.pct = Math.max(j.pct, Math.min(DL_SHARE, frac * DL_SHARE))
+        j.speed = fin ? null : num(spd)
+        j.eta = fin ? null : num(eta)
         j.stage = 'downloading'
+        j.phase = 'dl'
     } else if (line.startsWith('@@P|')) {
         const [, name, st] = line.split('|')
         if (st === 'started') {
@@ -576,9 +767,13 @@ function onLine(j, run, line) {
                     .replace(/([a-z])([A-Z])/g, '$1 $2')
                     .toLowerCase()
             j.speed = j.eta = null
+            j.phase = 'post'
         }
     } else if (/^ERROR:/i.test(line)) {
         j.errLine = lastError(line) || j.errLine
+    } else if (j.phase === 'prep') {
+        const hit = PREP.find(([re]) => re.test(line))
+        if (hit) j.stage = hit[1]
     }
     if (line && !line.startsWith('@@')) {
         j.tail.push(line)
@@ -645,14 +840,36 @@ async function start(j) {
     running++
     j.status = 'running'
     j.stage = 'starting'
+    j.phase = 'prep'
     j.startedAt = Date.now()
     try {
+        j.infoFile = await rawFor(j)
+        if (j.cancelled) return
+        j.stage = 'starting'
         const runs = buildRuns(j)
         j.runs = runs.length
+        j.slots = runs.reduce((a, r) => a + r.streams, 0)
+        j.hints =
+            !j.playlist && j.slots > 1 && j.o.est.length === j.slots
+                ? j.o.est
+                : null
+        let base = 0
         for (let r = 0; r < runs.length; r++) {
             if (j.cancelled) return
             j.run = r
-            const code = await runOne(j, runs[r])
+            j.slotBase = base
+            base += runs[r].streams
+            let code = await runOne(j, runs[r])
+            if (
+                code !== 0 &&
+                j.infoFile &&
+                j.phase === 'prep' &&
+                !j.cancelled
+            ) {
+                j.infoFile = null
+                runs.splice(0, runs.length, ...buildRuns(j))
+                code = await runOne(j, runs[r])
+            }
             if (j.cancelled) return
             if (code !== 0) {
                 const files = await collect(j.dir)
@@ -666,6 +883,7 @@ async function start(j) {
         if (!j.files.length)
             throw new Error('finished but no file was produced')
         j.pct = 100
+        j.phase = 'done'
         j.stage = 'ready'
         j.speed = j.eta = null
         j.touch = Date.now()
@@ -678,6 +896,7 @@ async function start(j) {
                 console.log(j.tail.map((x) => '      ' + x).join('\n'))
             j.error = e.message
             j.stage = 'failed'
+            j.phase = 'done'
             end(j, 'error')
             rmDir(j)
         }
@@ -707,6 +926,12 @@ function createJob(u, o) {
         playlist: o.playlist || u.listOnly,
         status: 'queued',
         stage: 'queued',
+        phase: 'queued',
+        infoFile: null,
+        slots: 1,
+        slotBase: 0,
+        hints: null,
+        real: {},
         pct: 0,
         speed: null,
         eta: null,
@@ -751,6 +976,7 @@ function view(j) {
         id: j.id,
         status: j.status,
         stage: j.stage,
+        phase: j.phase,
         pct: Math.round(j.pct * 10) / 10,
         speed: j.speed,
         eta: j.eta,
@@ -776,6 +1002,11 @@ function view(j) {
 
 setInterval(() => {
     const now = Date.now()
+    for (const [k, e] of infoCache)
+        if (now - e.t > CFG.infoTtl) {
+            dropRaw(e)
+            infoCache.delete(k)
+        }
     for (const j of jobs.values()) {
         if (j.status === 'ready' && j.inflight === 0 && now >= deadline(j)) {
             j.stage = 'removed'
@@ -789,6 +1020,62 @@ setInterval(() => {
         } else if (j.endedAt && now - j.endedAt > 10 * 60e3) jobs.delete(j.id)
     }
 }, 2000).unref()
+
+const subs = new Set()
+let sseTimer = null
+const sseSend = (sub, ev, data) => {
+    sub.res.write(`event: ${ev}\ndata: ${data}\n\n`)
+    sub.at = Date.now()
+}
+const sigOf = (v) =>
+    JSON.stringify({
+        ...v,
+        expiresIn: v.expiresIn == null ? null : Math.floor(Date.now() / 5000),
+    })
+function sseTick() {
+    const now = Date.now()
+    for (const sub of subs) {
+        if (sub.res.destroyed) {
+            subs.delete(sub)
+            continue
+        }
+        if (sub.res.writableLength > 256e3) continue
+        for (const id of sub.ids) {
+            const j = jobs.get(id)
+            const v = j ? view(j) : { id, missing: true }
+            const sig = sigOf(v)
+            if (sub.last.get(id) === sig) continue
+            sub.last.set(id, sig)
+            sseSend(sub, 'job', JSON.stringify(v))
+        }
+        if (now - sub.at > 10e3) sseSend(sub, 'ping', now)
+    }
+    if (!subs.size) {
+        clearInterval(sseTimer)
+        sseTimer = null
+    }
+}
+function sseOpen(req, res, ids) {
+    if (subs.size >= CFG.maxSse)
+        return json(res, 503, { error: 'too many open streams' })
+    req.socket.setNoDelay(true)
+    req.socket.setKeepAlive(true)
+    res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+    })
+    res.write(': ' + ' '.repeat(2048) + '\nretry: 2000\n\n')
+    const sub = { res, ids, last: new Map(), at: Date.now() }
+    subs.add(sub)
+    const gone = () => subs.delete(sub)
+    req.on('close', gone)
+    res.on('error', gone)
+    sseSend(sub, 'hello', '1')
+    if (!sseTimer) sseTimer = setInterval(sseTick, 250)
+    sseTick()
+}
 
 const dispo = (name) => {
     const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
@@ -993,6 +1280,26 @@ async function route(req, res) {
                 error: e.message,
             })
         }
+    }
+
+    if (p === '/api/peek' && req.method === 'POST') {
+        let b
+        try {
+            b = await readBody(req)
+        } catch (e) {
+            return json(res, 400, { error: e.message })
+        }
+        const url = parseUrl(b.url)
+        if (!url) return json(res, 400, { error: 'invalid link' })
+        return json(res, 200, (await peek(url)) || {})
+    }
+
+    if (p === '/api/events' && req.method === 'GET') {
+        const ids = (u.searchParams.get('ids') || '')
+            .split(',')
+            .filter((x) => /^[0-9a-f]{24}$/.test(x))
+            .slice(0, 40)
+        return sseOpen(req, res, ids)
     }
 
     if (p === '/api/jobs' && req.method === 'POST') {

@@ -91,7 +91,11 @@
     const flag = (n) => $(`input[name="${n}"]`).checked
 
     let info = null,
-        checkedUrl = ''
+        peekInfo = null,
+        checkedUrl = '',
+        checkSeq = 0,
+        loadTimer = 0,
+        langList = []
 
     const toSec = (s) => {
         const p = String(s || '')
@@ -120,9 +124,20 @@
             )[0]
     }
     function pickAudio() {
-        const t = val('track'),
+        const t = val('container') === 'webm' ? 'opus' : val('track'),
             want = t === 'm4a' ? 'mp4a' : t === 'opus' ? 'opus' : ''
-        const all = info.af.slice().sort((a, b) => b.s - a.s)
+        let all = info.af.slice()
+        const lang = val('alang')
+        if (lang) {
+            const x = all.filter((f) => f.l === lang)
+            if (x.length) all = x
+        }
+        const cap = { std: 140, low: 80 }[val('abr')]
+        if (cap) {
+            const x = all.filter((f) => f.b && f.b <= cap)
+            if (x.length) all = x
+        }
+        all.sort((a, b) => b.s - a.s)
         return all.find((f) => want && f.c.startsWith(want)) || all[0] || null
     }
     const KBPS = { best: 245, good: 190, medium: 130, small: 65 }
@@ -180,7 +195,8 @@
                 a &&
                 a.s &&
                 ((f === 'm4a' && a.c.startsWith('mp4a')) ||
-                    (f === 'opus' && a.c === 'opus'))
+                    (f === 'opus' && a.c === 'opus') ||
+                    f === 'best')
             )
                 add({ n: a.s * (span / dur), guess: false })
             else
@@ -214,15 +230,26 @@
     function sync() {
         const mode = val('mode')
         $$('[data-for]').forEach((e) => {
-            e.hidden = !e.dataset.for.split(' ').includes(mode)
+            let hid = !e.dataset.for.split(' ').includes(mode)
+            if (e.id === 'lang-wrap' && !langList.length) hid = true
+            e.hidden = hid
         })
-        const lossless = ['flac', 'wav'].includes(val('afmt'))
+        $('#webm-hint').hidden = val('container') !== 'webm' || mode === 'audio'
+        const lossless = ['flac', 'wav', 'alac', 'best'].includes(val('afmt'))
         $('#aq-wrap').hidden = mode !== 'audio' || lossless
         $('#sb-wrap').hidden = !flag('sponsor')
         saveOpts()
         updateEst()
     }
-    const OPT_RADIOS = ['mode', 'container', 'afmt', 'aq', 'track', 'res']
+    const OPT_RADIOS = [
+        'mode',
+        'container',
+        'afmt',
+        'aq',
+        'track',
+        'abr',
+        'res',
+    ]
     const OPT_BOOLS = ['h264', 'meta', 'thumb', 'sponsor', 'subs']
     const sbList = () => $$('input[name="sb"]:checked').map((e) => e.value)
     function saveOpts() {
@@ -288,6 +315,35 @@
         )
     }
 
+    const langName = (c) => {
+        try {
+            return (
+                new Intl.DisplayNames(['en'], { type: 'language' }).of(c) || c
+            )
+        } catch {
+            return c
+        }
+    }
+    function buildLang(list) {
+        langList = list || []
+        $('#lang-chips').replaceChildren(
+            ...(langList.length ? ['', ...langList] : []).map((c, i) =>
+                h(
+                    'label',
+                    { class: 'chip' },
+                    h('input', {
+                        type: 'radio',
+                        name: 'alang',
+                        value: c,
+                        checked: i === 0,
+                    }),
+                    h('span', null, c ? langName(c) : 'default'),
+                ),
+            ),
+        )
+        sync()
+    }
+
     const say = (t, ok) => {
         el.msg.hidden = !t
         el.msg.textContent = t || ''
@@ -296,6 +352,36 @@
     const looksLikeUrl = (s) =>
         /^(https?:\/\/)?[\w-]+(\.[\w-]+)+\S*$/i.test(s.trim())
 
+    function showPeek(p) {
+        peekInfo = p
+        const t0 = Date.now()
+        const load = h('div', { class: 'pv-load' }, 'loading formats...')
+        clearInterval(loadTimer)
+        loadTimer = setInterval(() => {
+            load.textContent =
+                'loading formats... ' +
+                Math.round((Date.now() - t0) / 1000) +
+                's'
+        }, 1000)
+        el.preview.replaceChildren(
+            p.thumbnail
+                ? h('img', {
+                      src: p.thumbnail,
+                      alt: '',
+                      referrerpolicy: 'no-referrer',
+                      onerror: (e) => (e.target.style.visibility = 'hidden'),
+                  })
+                : h('div', { class: 'thumb' }),
+            h(
+                'div',
+                { style: 'min-width:0' },
+                h('div', { class: 'pv-title' }, p.title || 'untitled'),
+                h('div', { class: 'pv-sub' }, p.uploader || ''),
+                load,
+            ),
+        )
+    }
+
     async function checkLink() {
         const url = el.url.value.trim()
         if (!url) return say('paste a link first')
@@ -303,6 +389,9 @@
         say('')
         checkedUrl = url
         info = null
+        peekInfo = null
+        const seq = ++checkSeq
+        clearInterval(loadTimer)
         el.preview.hidden = false
         el.preview.replaceChildren(
             h('div', { class: 'thumb skeleton-line' }),
@@ -314,14 +403,25 @@
             ),
         )
         el.check.disabled = true
+        post('/api/peek', { url })
+            .then((p) => {
+                if (seq === checkSeq && !info && p && p.title) showPeek(p)
+            })
+            .catch(() => {})
         try {
-            info = await post('/api/info', { url, playlist: el.pl.checked })
+            const r = await post('/api/info', { url, playlist: el.pl.checked })
+            if (seq !== checkSeq) return
+            info = r
             showInfo()
         } catch (e) {
-            el.preview.hidden = true
+            if (seq !== checkSeq) return
+            if (!peekInfo) el.preview.hidden = true
             say(e.message)
         } finally {
-            el.check.disabled = false
+            if (seq === checkSeq) {
+                clearInterval(loadTimer)
+                el.check.disabled = false
+            }
         }
     }
 
@@ -359,6 +459,7 @@
             ? 'this link is a playlist, every video will be grabbed'
             : 'grab the whole playlist, not just this video'
         buildRes(i.kind === 'video' ? i.heights : null)
+        buildLang(i.kind === 'video' ? i.langs : [])
         updateEst()
         if (i.live)
             say('this looks like a live stream, it may not finish', false)
@@ -373,7 +474,14 @@
 
     function addJob(meta, fresh) {
         if (jobs.has(meta.id)) return
-        const J = { meta, snap: null, sig: '', until: null }
+        const J = {
+            meta,
+            snap: null,
+            sig: '',
+            until: null,
+            seen: false,
+            anim: newAnim(),
+        }
         const bar = h('i'),
             stage = h('span'),
             nums = h('span'),
@@ -423,7 +531,7 @@
         saved()
         if (fresh)
             J.card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-        schedule(300)
+        reconnect()
     }
 
     async function dismiss(J, remote) {
@@ -435,15 +543,89 @@
         jobs.delete(J.meta.id)
         saved()
         el.queueWrap.hidden = jobs.size === 0
+        reconnect()
     }
 
-    function render(J) {
+    function newAnim() {
+        const t = performance.now()
+        return {
+            shown: 0,
+            target: 0,
+            tAt: t,
+            rate: 0,
+            samples: [],
+            etaAt: null,
+            spd: null,
+            phase: 'queued',
+            phaseAt: t,
+            last: t,
+        }
+    }
+    function feed(a, s, now) {
+        if (s.phase !== a.phase) {
+            if (a.phase === 'dl') {
+                a.samples = []
+                a.rate = 0
+            }
+            a.phase = s.phase
+            a.phaseAt = now
+        }
+        if (s.phase !== 'dl') {
+            a.etaAt = null
+            a.spd = null
+            return
+        }
+        a.samples.push([now, s.pct])
+        while (a.samples.length > 2 && now - a.samples[0][0] > 5000)
+            a.samples.shift()
+        const f = a.samples[0],
+            l = a.samples[a.samples.length - 1]
+        if (l[0] - f[0] > 400) {
+            const inst = (l[1] - f[1]) / ((l[0] - f[0]) / 1000)
+            a.rate = a.rate ? a.rate * 0.5 + inst * 0.5 : inst
+        }
+        a.target = s.pct
+        a.tAt = now
+        if (s.speed) a.spd = a.spd ? a.spd * 0.7 + s.speed * 0.3 : s.speed
+        const rem = a.rate > 0.01 ? (96 - s.pct) / a.rate : s.eta
+        if (rem != null && isFinite(rem)) {
+            const fin = Date.now() + rem * 1000
+            a.etaAt = a.etaAt == null ? fin : a.etaAt * 0.85 + fin * 0.15
+        }
+    }
+    function step(a, status, now) {
+        const dt = Math.max(0, (now - a.last) / 1000)
+        a.last = now
+        if (status === 'error' || status === 'gone' || status === 'expired')
+            return
+        let goal = 0,
+            tau = 0.35
+        if (status === 'ready') {
+            goal = 100
+            tau = 0.15
+        } else if (a.phase === 'dl') {
+            goal = Math.min(
+                96,
+                a.target + a.rate * Math.min(2, (now - a.tAt) / 1000),
+            )
+        } else if (a.phase === 'post') {
+            goal = 96 + 3 * (1 - Math.exp(-(now - a.phaseAt) / 8000))
+        } else if (a.phase === 'prep') {
+            goal = 4 * (1 - Math.exp(-(now - a.phaseAt) / 6000))
+        }
+        a.shown = Math.max(
+            a.shown,
+            a.shown + (goal - a.shown) * (1 - Math.exp(-dt / tau)),
+        )
+    }
+    function paint(J) {
         const s = J.snap,
+            a = J.anim,
             u = J.ui
-        J.card.className = 'card job ' + (s.status || '')
-        u.bar.style.width = (s.status === 'ready' ? 100 : s.pct || 0) + '%'
-        J.until = s.expiresIn != null ? Date.now() + s.expiresIn * 1000 : null
-
+        if (!s) return
+        const live = s.status === 'queued' || s.status === 'running'
+        u.bar.style.transform = `scaleX(${(s.status === 'ready' ? 100 : a.shown) / 100})`
+        u.bar.parentNode.classList.toggle('busy', live && a.phase !== 'dl')
         let left = s.stage,
             right = ''
         if (s.status === 'queued') left = 'waiting for a free slot...'
@@ -451,9 +633,11 @@
             if (s.n > 1 && s.stage === 'downloading')
                 left += ` ${s.item}/${s.n}`
             right = [
-                s.speed ? bytes(s.speed) + '/s' : '',
-                s.eta != null ? 'eta ' + clock(s.eta) : '',
-                Math.floor(s.pct) + '%',
+                a.spd ? bytes(a.spd) + '/s' : '',
+                a.etaAt != null
+                    ? 'eta ' + clock((a.etaAt - Date.now()) / 1000)
+                    : '',
+                Math.floor(a.shown) + '%',
             ]
                 .filter(Boolean)
                 .join(' · ')
@@ -461,12 +645,45 @@
         else if (s.status === 'error') left = ''
         else if (s.status === 'expired' || s.status === 'gone')
             left = 'removed from the server'
-        u.stage.replaceChildren(
-            s.status === 'error'
-                ? h('span', { class: 'err' }, s.error || 'failed')
-                : left,
-        )
-        u.nums.textContent = right
+        const key = s.status === 'error' ? 'e|' + (s.error || '') : left
+        if (key !== J.leftKey) {
+            J.leftKey = key
+            u.stage.replaceChildren(
+                s.status === 'error'
+                    ? h('span', { class: 'err' }, s.error || 'failed')
+                    : left,
+            )
+        }
+        if (right !== u.nums.textContent) u.nums.textContent = right
+    }
+    let raf = 0
+    function loop(now) {
+        raf = 0
+        let again = false
+        for (const J of jobs.values()) {
+            const s = J.snap
+            if (!s) continue
+            step(J.anim, s.status, now)
+            paint(J)
+            if (
+                s.status === 'queued' ||
+                s.status === 'running' ||
+                (s.status === 'ready' && J.anim.shown < 99.8)
+            )
+                again = true
+        }
+        if (again) raf = requestAnimationFrame(loop)
+    }
+    const kick = () => {
+        if (!raf) raf = requestAnimationFrame(loop)
+    }
+
+    function render(J) {
+        const s = J.snap,
+            u = J.ui
+        J.card.className = 'card job ' + (s.status || '')
+        J.until = s.expiresIn != null ? Date.now() + s.expiresIn * 1000 : null
+        paint(J)
 
         const sig = [
             s.status,
@@ -536,7 +753,112 @@
         u.actions.replaceChildren(...acts)
     }
 
-    function tickClean() {
+    function onSnap(id, s) {
+        const J = jobs.get(id)
+        if (!J) return
+        if (s && s.missing) s = null
+        const first = !J.seen
+        J.seen = true
+        if (!s || (first && ['expired', 'gone', 'error'].includes(s.status)))
+            return dismiss(J, false)
+        J.snap = s
+        feed(J.anim, s, performance.now())
+        render(J)
+        kick()
+    }
+
+    let es = null,
+        esKey = '',
+        lastMsg = 0,
+        usePoll = typeof EventSource === 'undefined',
+        pollTimer = null,
+        rt = null
+    const closeES = () => {
+        if (es) es.close()
+        es = null
+        esKey = ''
+    }
+    function connect() {
+        const ids = [...jobs.keys()].sort()
+        if (!ids.length) {
+            closeES()
+            return
+        }
+        if (usePoll) {
+            clearTimeout(pollTimer)
+            pollTimer = setTimeout(poll, 0)
+            return
+        }
+        const key = ids.join(',')
+        if (es && key === esKey) return
+        closeES()
+        esKey = key
+        lastMsg = Date.now()
+        const src = (es = new EventSource('/api/events?ids=' + key))
+        let hello = false
+        const helloT = setTimeout(() => {
+            if (!hello && es === src) {
+                closeES()
+                usePoll = true
+                connect()
+            }
+        }, 5000)
+        src.addEventListener('hello', () => {
+            hello = true
+            clearTimeout(helloT)
+            lastMsg = Date.now()
+        })
+        src.addEventListener('ping', () => (lastMsg = Date.now()))
+        src.addEventListener('job', (e) => {
+            lastMsg = Date.now()
+            try {
+                const v = JSON.parse(e.data)
+                onSnap(v.id, v)
+            } catch {}
+        })
+    }
+    const reconnect = () => {
+        clearTimeout(rt)
+        rt = setTimeout(connect, 50)
+    }
+    setInterval(() => {
+        if (es && Date.now() - lastMsg > 25000) {
+            closeES()
+            connect()
+        }
+    }, 5000)
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            if (es && Date.now() - lastMsg > 15000) {
+                closeES()
+                connect()
+            }
+            kick()
+        }
+    })
+
+    async function poll() {
+        const ids = [...jobs.keys()]
+        if (!usePoll || !ids.length) return
+        let data = null
+        try {
+            data = await (
+                await fetch('/api/status?ids=' + ids.join(','))
+            ).json()
+        } catch {
+            pollTimer = setTimeout(poll, 3000)
+            return
+        }
+        let busy = false
+        for (const id of ids) {
+            onSnap(id, data[id])
+            const s = data[id]
+            if (s && (s.status === 'queued' || s.status === 'running'))
+                busy = true
+        }
+        pollTimer = setTimeout(poll, busy ? 1000 : 4000)
+    }
+    const tickClean = () => {
         for (const J of jobs.values()) {
             const s = J.snap
             if (!s || s.status !== 'ready') {
@@ -552,46 +874,6 @@
                           : 'auto-deletes in ') +
                       clock((J.until - Date.now()) / 1000)
         }
-    }
-
-    let timer = null,
-        firstPoll = true
-    const schedule = (ms) => {
-        clearTimeout(timer)
-        timer = setTimeout(poll, ms)
-    }
-    async function poll() {
-        const ids = [...jobs.keys()]
-        if (!ids.length) return schedule(4000)
-        let data = null
-        try {
-            data = await (
-                await fetch('/api/status?ids=' + ids.join(','))
-            ).json()
-        } catch {
-            return schedule(3000)
-        }
-        let busy = false
-        for (const id of ids) {
-            const J = jobs.get(id)
-            if (!J) continue
-            const s = data[id]
-            if (
-                !s ||
-                (firstPoll && ['expired', 'gone', 'error'].includes(s.status))
-            ) {
-                if (firstPoll || !s) {
-                    dismiss(J, false)
-                    continue
-                }
-            }
-            J.snap = s
-            render(J)
-            if (s.status === 'queued' || s.status === 'running') busy = true
-        }
-        firstPoll = false
-        tickClean()
-        schedule(busy ? 1000 : 4000)
     }
     setInterval(tickClean, 1000)
 
@@ -611,6 +893,12 @@
             afmt: val('afmt'),
             aq: val('aq'),
             track: val('track'),
+            abr: val('abr'),
+            alang: val('alang'),
+            est: (() => {
+                const p = estimate()
+                return p ? Array.from(p).map(Math.round) : []
+            })(),
             name: txt('name'),
             from: txt('from'),
             to: txt('to'),
@@ -623,7 +911,8 @@
                 (el.pl.checked && !el.plWrap.hidden) ||
                 !!(info && info.listOnly),
         }
-        const fresh = info && checkedUrl === url
+        const pv = checkedUrl === url ? info || peekInfo : null
+        const fresh = !!pv
         try {
             const { id } = await post('/api/jobs', body)
             const label = {
@@ -644,9 +933,9 @@
                 {
                     id,
                     at: Date.now(),
-                    thumb: fresh ? info.thumbnail : null,
+                    thumb: fresh ? pv.thumbnail : null,
                     title: fresh
-                        ? info.title || url
+                        ? pv.title || url
                         : url.replace(/^https?:\/\//, ''),
                     sub: [label, q, body.playlist ? 'playlist' : '']
                         .filter(Boolean)
@@ -676,6 +965,11 @@
     )
     el.url.addEventListener('input', () => {
         if (el.url.value.trim() !== checkedUrl) {
+            checkSeq++
+            clearInterval(loadTimer)
+            el.check.disabled = false
+            peekInfo = null
+            buildLang([])
             info = null
             el.preview.hidden = true
             el.plWrap.hidden = true
@@ -694,7 +988,6 @@
     buildRes(null)
     sync()
     for (const m of store.get('grab.jobs', [])) addJob(m, false)
-    poll()
 
     fetch('/api/config')
         .then((r) => r.json())

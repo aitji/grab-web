@@ -239,6 +239,7 @@ input[type='url']:focus {
     line-height: 1.3;
     display: -webkit-box;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
 }
@@ -285,6 +286,7 @@ input[type='url']:focus {
     text-overflow: ellipsis;
     display: -webkit-box;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     -webkit-box-orient: vertical;
     word-break: break-word;
 }
@@ -306,6 +308,7 @@ input[type='url']:focus {
     color: var(--accent-hi);
 }
 .bar {
+    position: relative;
     height: 4px;
     background: var(--surface-2);
     border-radius: 99px;
@@ -314,10 +317,41 @@ input[type='url']:focus {
 .bar i {
     display: block;
     height: 100%;
-    width: 0;
+    width: 100%;
     background: var(--accent);
     border-radius: 99px;
-    transition: width 300ms ease;
+    transform: scaleX(0);
+    transform-origin: left center;
+    will-change: transform;
+}
+.bar.busy::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+        90deg,
+        transparent,
+        rgba(255, 255, 255, 0.28),
+        transparent
+    );
+    transform: translateX(-100%);
+    animation: bar-shim 1.3s linear infinite;
+}
+@keyframes bar-shim {
+    to {
+        transform: translateX(100%);
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .bar.busy::after {
+        animation: none;
+    }
+}
+.pv-load {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    color: var(--text-faint);
+    margin-top: 0.25rem;
 }
 .job.ready .bar i {
     background: var(--accent-hi);
