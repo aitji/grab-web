@@ -1,20 +1,42 @@
-# grab-web (go)
+# **grab-web (go)**
 
-tiny web ui for yt-dlp, built for locally host on termux.\
-this is go port, it lighter than js
+tiny web ui for yt-dlp, built for locally host on termux
 
-## build + run (termux)
+- [**grab-web (go)**](#grab-web-go)
+  - [get the code](#get-the-code)
+  - [requirements + build (termux)](#requirements--build-termux)
+  - [run](#run)
+  - [update](#update)
+
+## get the code
 ```shell
-pkg install golang yt-dlp ffmpeg zip
-go build -ldflags "-s -w" -o grab-web .
-./grab-web
+git clone https://github.com/USER/grab-web--go
+cd grab-web--go
 ```
 
-open `http://localhost:8787` (localhost can also be tailscale ip)
+## requirements + build (termux)
 
+```shell
+pkg install golang yt-dlp ffmpeg
+go build -ldflags "-s -w" -o grab-web .
+```
+the web ui is embedded, so `grab-web` is a single file
+
+## run
+```shell
+./grab-web
+```
+open `http://localhost:8787`\
+localhost can also be tailscale ip
+
+restart:
 ```shell
 pkill -x grab-web
 ./grab-web
 ```
+
+## update
+
+`git pull` then build again
 
 protect by `MIT License`
