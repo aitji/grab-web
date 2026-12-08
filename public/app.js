@@ -973,13 +973,17 @@
         lastMsg = 0,
         usePoll = typeof EventSource === 'undefined',
         pollTimer = null,
-        rt = null
+        rt = null,
+        idleClosed = false,
+        lastBusyAt = Date.now()
+    const IDLE_MS = 10 * 60 * 1000
     const closeES = () => {
         if (es) es.close()
         es = null
         esKey = ''
     }
     function connect() {
+        idleClosed = false
         const ids = [...jobs.keys()].sort()
         if (!ids.length) {
             closeES()
@@ -1010,6 +1014,10 @@
             lastMsg = Date.now()
         })
         src.addEventListener('ping', () => (lastMsg = Date.now()))
+        src.addEventListener('bye', () => {
+            closeES()
+            idleClosed = true
+        })
         src.addEventListener('job', (e) => {
             lastMsg = Date.now()
             try {
@@ -1028,7 +1036,17 @@
             connect()
         }
     }, 5000)
+    let lastWake = 0
+    const wake = () => {
+        if (!idleClosed || Date.now() - lastWake < 1000) return
+        lastWake = Date.now()
+        lastBusyAt = Date.now()
+        connect()
+    }
+    for (const t of ['pointerdown', 'keydown', 'touchstart', 'focus'])
+        window.addEventListener(t, wake, { passive: true })
     document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) wake()
         if (!document.hidden) {
             if (es && Date.now() - lastMsg > 15000) {
                 closeES()
@@ -1041,6 +1059,10 @@
     async function poll() {
         const ids = [...jobs.keys()]
         if (!usePoll || !ids.length) return
+        if (Date.now() - lastBusyAt > IDLE_MS) {
+            idleClosed = true
+            return
+        }
         let data = null
         try {
             data = await (
@@ -1057,6 +1079,7 @@
             if (s && (s.status === 'queued' || s.status === 'running'))
                 busy = true
         }
+        if (busy) lastBusyAt = Date.now()
         pollTimer = setTimeout(poll, busy ? 1000 : 4000)
     }
     const tickClean = () => {

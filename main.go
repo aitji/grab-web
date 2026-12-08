@@ -46,6 +46,8 @@ type Config struct {
 	Grace       time.Duration
 	JobTimeout  time.Duration
 	InfoTTL     time.Duration
+	SleepAfter  time.Duration
+	SSEIdle     time.Duration
 }
 
 var cfg Config
@@ -91,6 +93,8 @@ func loadConfig() {
 		Grace:       time.Duration(envInt("GRACE_SEC", 90)) * time.Second,
 		JobTimeout:  time.Duration(envInt("JOB_TIMEOUT_MIN", 90)) * time.Minute,
 		InfoTTL:     time.Duration(envInt("INFO_TTL_MIN", 10)) * time.Minute,
+		SleepAfter:  time.Duration(envInt("SLEEP_MIN", 30)) * time.Minute,
+		SSEIdle:     time.Duration(envInt("SSE_IDLE_MIN", 10)) * time.Minute,
 	}
 }
 
@@ -267,6 +271,7 @@ func route(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Path
+	touchActivity()
 
 	if cfg.Token != "" {
 		q := r.URL.Query()
@@ -635,6 +640,7 @@ func sseServe(w http.ResponseWriter, r *http.Request, ids []string) {
 	}
 	last := map[string]string{}
 	lastWrite := time.Now()
+	lastBusy := time.Now()
 	for {
 		mu.Lock()
 		active := false
@@ -664,6 +670,12 @@ func sseServe(w http.ResponseWriter, r *http.Request, ids []string) {
 			}
 		}
 		mu.Unlock()
+		if active {
+			lastBusy = time.Now()
+		} else if cfg.SSEIdle > 0 && time.Since(lastBusy) > cfg.SSEIdle {
+			write("event: bye\ndata: idle\n\n")
+			return
+		}
 		for _, e := range evs {
 			if !write("event: job\ndata: " + e.body + "\n\n") {
 				return
@@ -770,6 +782,8 @@ func main() {
 		}
 	}
 	fmt.Println()
+
+	initSleep()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

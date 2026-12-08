@@ -181,6 +181,15 @@ func baseArgs(dir string, p Prof) []string {
 	)
 }
 
+var infoFast = []string{
+	"--socket-timeout", "10",
+	"--retries", "2",
+	"--extractor-retries", "1",
+	"--skip-download",
+	"--no-write-comments",
+	"--extractor-args", "youtube:skip=translated_subs",
+}
+
 type infoRes struct {
 	v   map[string]any
 	raw string
@@ -215,6 +224,7 @@ func info(u *urlInfo, playlist, cookies bool) (*infoRes, error) {
 	}
 	defer os.RemoveAll(dir)
 	args := append(baseArgs(dir, Prof{cookies: cookies}), "--no-warnings", "-J")
+	args = append(args, infoFast...)
 	if playlist {
 		args = append(args, "--flat-playlist", "--yes-playlist")
 	} else {
@@ -222,7 +232,7 @@ func info(u *urlInfo, playlist, cookies bool) (*infoRes, error) {
 	}
 	args = append(args, "--", u.href)
 
-	ctx, stop := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, stop := context.WithTimeout(context.Background(), 25*time.Second)
 	defer stop()
 	cmd := newCmd(ctx, cfg.Ytdlp, args...)
 	out := &capWriter{limit: 40e6}
@@ -281,7 +291,7 @@ func infoRetry(u *urlInfo, playlist bool) (*infoRes, error) {
 		}
 		return nil, e
 	}
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	return info(u, playlist, withC)
 }
 
