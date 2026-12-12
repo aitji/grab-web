@@ -109,7 +109,8 @@
     function pickVideo() {
         const lim = val('res') === 'best' || !val('res') ? 1e9 : +val('res')
         const fcap = +val('fps') || 0
-        const base = info.vf.filter((f) => f.h <= lim)
+        const src = info.vf.length ? info.vf : info.mf || []
+        const base = src.filter((f) => f.h <= lim)
         const narrow = (list) => {
             if (flag('h264')) {
                 const a = list.filter((f) => f.c.startsWith('avc1'))
@@ -133,6 +134,7 @@
                     b.r - a.r ||
                     (VRANK[a.c.slice(0, 4)] ?? 9) -
                         (VRANK[b.c.slice(0, 4)] ?? 9) ||
+                    b.x - a.x ||
                     b.s - a.s,
             )[0]
     }
@@ -183,7 +185,8 @@
         return GUESS_V[k.find((x) => h <= x) || 4320]
     }
     function sizeFor(f, span, dur, isVideo) {
-        if (f && f.s) return { n: f.s * (span / dur), guess: false }
+        if (f && f.s)
+            return { n: f.s * (span / dur), guess: !f.x || span < dur }
         if (f && f.b) return { n: f.b * 125 * span, guess: true }
         const kbps = isVideo ? guessV(f ? f.h : 720) : 128
         return { n: kbps * 125 * span, guess: true }
@@ -273,7 +276,8 @@
                     true,
                     'video (size unknown)',
                 )
-            if (mode === 'av' || mode === 'split') {
+            const muxed = v && !info.vf.length && !info.af.length
+            if ((mode === 'av' || mode === 'split') && !muxed) {
                 const track =
                     val('container') === 'webm' ? 'opus' : val('track')
                 const want = { m4a: 'mp4a', opus: 'opus' }[track] || ''

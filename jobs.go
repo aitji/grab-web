@@ -251,7 +251,8 @@ func buildRuns(j *Job, prof Prof) []Run {
 	}
 	common := cat(baseArgs(j.dir, prof),
 		sl("--newline", "--no-mtime", "--concurrent-fragments", strconv.Itoa(conc),
-			"--fragment-retries", "10", "--retry-sleep", "fragment:exp=1:15", "--retry-sleep", "http:exp=1:15"))
+			"-S", "lang,quality,res,fps,hdr:12,vcodec,channels,acodec,proto",
+		"--fragment-retries", "10", "--retry-sleep", "fragment:exp=1:15", "--retry-sleep", "http:exp=1:15"))
 	if prof.ffmpegHls {
 		common = append(common, "--downloader", "m3u8:ffmpeg")
 	} else {

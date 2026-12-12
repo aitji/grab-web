@@ -157,6 +157,7 @@ type Prof struct {
 	reuse     bool
 	ffmpegHls bool
 	client    string
+	skip      string
 	cookies   bool
 }
 
@@ -172,8 +173,12 @@ func baseArgs(dir string, p Prof) []string {
 	if client == "" {
 		client = cfg.Client
 	}
+	yt := "youtube:player_client=" + client
+	if p.skip != "" {
+		yt += ";skip=" + p.skip
+	}
 	return append(a,
-		"--extractor-args", "youtube:player_client="+client,
+		"--extractor-args", yt,
 		"--no-colors",
 		"--socket-timeout", "30",
 		"--retries", "10",
@@ -187,7 +192,6 @@ var infoFast = []string{
 	"--extractor-retries", "1",
 	"--skip-download",
 	"--no-write-comments",
-	"--extractor-args", "youtube:skip=translated_subs",
 }
 
 type infoRes struct {
@@ -217,13 +221,13 @@ func (c *capWriter) Write(b []byte) (int, error) {
 	return c.buf.Write(b)
 }
 
-func info(u *urlInfo, playlist, cookies bool) (*infoRes, error) {
+func info(u *urlInfo, playlist, cookies bool, client string) (*infoRes, error) {
 	dir, err := os.MkdirTemp(cfg.Work, "i-")
 	if err != nil {
 		return nil, &infoErr{msg: "work folder is not writable", retry: false}
 	}
 	defer os.RemoveAll(dir)
-	args := append(baseArgs(dir, Prof{cookies: cookies}), "--no-warnings", "-J")
+	args := append(baseArgs(dir, Prof{cookies: cookies, client: client, skip: "translated_subs"}), "--no-warnings", "-J")
 	args = append(args, infoFast...)
 	if playlist {
 		args = append(args, "--flat-playlist", "--yes-playlist")
@@ -276,14 +280,17 @@ func info(u *urlInfo, playlist, cookies bool) (*infoRes, error) {
 
 func infoRetry(u *urlInfo, playlist bool) (*infoRes, error) {
 	withC := needsCookies(u.href)
-	r, err := info(u, playlist, withC)
+	r, err := info(u, playlist, withC, "")
+	if err != nil && cfg.Client != "default" && !err.(*infoErr).login {
+		r, err = info(u, playlist, withC, "default")
+	}
 	if err == nil {
 		return r, nil
 	}
 	e := err.(*infoErr)
 	if e.login && !withC && hasCookies() {
 		markCookies(u.href)
-		return info(u, playlist, true)
+		return info(u, playlist, true, "")
 	}
 	if !e.retry {
 		if e.login && withC {
@@ -292,7 +299,7 @@ func infoRetry(u *urlInfo, playlist bool) (*infoRes, error) {
 		return nil, e
 	}
 	time.Sleep(300 * time.Millisecond)
-	return info(u, playlist, withC)
+	return info(u, playlist, withC, "")
 }
 
 func keyOf(href string, playlist bool) string {
@@ -481,6 +488,7 @@ func firstStr(m map[string]any, keys ...string) any {
 	return nil
 }
 
+const hlsAverage = 0.65
 func shape(j map[string]any, u *urlInfo) map[string]any {
 	base := map[string]any{"hasList": u.hasList, "listOnly": u.listOnly}
 	set := func(kv map[string]any) map[string]any {
@@ -511,6 +519,7 @@ func shape(j map[string]any, u *urlInfo) map[string]any {
 	type fmtT struct {
 		h, r, s, b float64
 		v, a, l    string
+		x, hls     bool
 	}
 	var all []fmtT
 	fl, _ := j["formats"].([]any)
@@ -520,11 +529,17 @@ func shape(j map[string]any, u *urlInfo) map[string]any {
 			continue
 		}
 		s := fnum(f, "filesize")
-		if s == 0 {
+		exact := s > 0
+		hls := strings.HasPrefix(str(f, "protocol"), "m3u8")
+		if s == 0 && !hls {
 			s = fnum(f, "filesize_approx")
 		}
 		if s == 0 && fnum(f, "tbr") > 0 && dur > 0 {
-			s = math.Round(fnum(f, "tbr") * 125 * dur)
+			s = fnum(f, "tbr") * 125 * dur
+			if hls {
+				s *= hlsAverage
+			}
+			s = math.Round(s)
 		}
 		b := fnum(f, "tbr")
 		if b == 0 {
@@ -535,7 +550,7 @@ func shape(j map[string]any, u *urlInfo) map[string]any {
 		}
 		lang := strings.ToLower(regexp.MustCompile(`[-_]`).Split(str(f, "language"), 2)[0])
 		all = append(all, fmtT{fnum(f, "height"), fnum(f, "fps"), s, b,
-			codecOf(str(f, "vcodec")), codecOf(str(f, "acodec")), lang})
+			codecOf(str(f, "vcodec")), codecOf(str(f, "acodec")), lang, exact, hls})
 	}
 	seen := map[float64]bool{}
 	heights := []float64{}
@@ -546,16 +561,37 @@ func shape(j map[string]any, u *urlInfo) map[string]any {
 		}
 	}
 	sort.Sort(sort.Reverse(sort.Float64Slice(heights)))
+	kind := func(f fmtT) string {
+		if f.v != "" {
+			return fmt.Sprint(f.h, f.r, f.v, f.a != "")
+		}
+		return "a" + f.a + f.l
+	}
+	direct := map[string]bool{}
+	for _, f := range all {
+		if !f.hls {
+			direct[kind(f)] = true
+		}
+	}
 	vf := []map[string]any{}
 	af := []map[string]any{}
+	mf := []map[string]any{}
 	langSeen := map[string]bool{}
 	langs := []string{}
 	for _, f := range all {
-		if f.v != "" && f.a == "" && f.h != 0 {
-			vf = append(vf, map[string]any{"h": f.h, "r": f.r, "c": f.v, "s": f.s, "b": f.b})
+		if f.hls && direct[kind(f)] {
+			continue
+		}
+		if f.v != "" && f.h != 0 {
+			m := map[string]any{"h": f.h, "r": f.r, "c": f.v, "s": f.s, "b": f.b, "x": f.x}
+			if f.a == "" {
+				vf = append(vf, m)
+			} else {
+				mf = append(mf, m)
+			}
 		}
 		if f.a != "" && f.v == "" {
-			af = append(af, map[string]any{"c": f.a, "s": f.s, "b": f.b, "l": f.l})
+			af = append(af, map[string]any{"c": f.a, "s": f.s, "b": f.b, "l": f.l, "x": f.x})
 			if f.l != "" && !langSeen[f.l] {
 				langSeen[f.l] = true
 				langs = append(langs, f.l)
@@ -570,6 +606,6 @@ func shape(j map[string]any, u *urlInfo) map[string]any {
 		"kind": "video", "id": nilIfEmpty(str(j, "id")), "date": nilIfEmpty(str(j, "upload_date")),
 		"title": nilIfEmpty(str(j, "title")), "uploader": firstStr(j, "uploader", "channel"),
 		"duration": nilIfZero(dur), "thumbnail": nilIfEmpty(str(j, "thumbnail")),
-		"heights": heights, "vf": vf, "af": af, "langs": langs, "live": live,
+		"heights": heights, "vf": vf, "af": af, "mf": mf, "langs": langs, "live": live,
 	})
 }
