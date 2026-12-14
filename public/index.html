@@ -9,43 +9,36 @@
             rel="icon"
             href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230c0a0b'/%3E%3Cpath d='M16 7v13m0 0l-5-5m5 5l5-5M9 25h14' stroke='%23e0607e' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
         />
-        <link rel="preconnect" href="https://cdn.jsdelivr.net" />
-        <link
-            rel="stylesheet"
-            href="https://cdn.jsdelivr.net/gh/aitji/aBit@bundle/dye/minimal.css"
-        />
         <link rel="stylesheet" href="/style.css" />
     </head>
     <body>
         <main class="container">
             <header class="head">
-                <p class="section-label">aitji / local</p>
-                <h1>grab<span class="accent">.</span></h1>
-                <p class="muted">
-                    paste a link, pick what you want, take the file. the server
-                    forgets it right after
-                </p>
+                <div>
+                    <h1>grab<span>.</span></h1>
+                    <p>local video downloader</p>
+                </div>
+                <div class="frames" aria-hidden="true"><i></i><i></i><i></i><b></b></div>
             </header>
 
-            <section class="card panel" id="panel">
-                <label class="field-label" for="url">link</label>
-                <div class="row">
-                    <input
-                        id="url"
-                        type="url"
-                        inputmode="url"
-                        placeholder="https://youtu.be/..."
-                        autocomplete="off"
-                        autocapitalize="off"
-                        spellcheck="false"
-                    />
-                    <button class="btn" id="check" type="button">check</button>
-                </div>
+            <div class="workspace">
+            <section class="panel" id="panel" aria-labelledby="download-heading">
+                <h2 id="download-heading">Download a clip</h2>
+                <form id="quick" method="post" action="/api/quick" novalidate>
+                    <label for="url">Video link</label>
+                    <input id="url" name="url" type="url" inputmode="url" placeholder="Paste a video URL" autocomplete="off" autocapitalize="off" spellcheck="false" />
+                    <button class="btn btn-accent quick-action" type="submit"><span class="download-icon" aria-hidden="true"></span>Quick MP4</button>
+                    <p class="hint">Streams a single clip directly to your browser when a combined MP4 is available.</p>
+                </form>
                 <div id="preview" class="preview" hidden></div>
-                <p id="msg" class="msg" hidden></p>
+                <p id="msg" class="msg" role="status" hidden></p>
 
+                <details class="custom" id="custom">
+                    <summary>Custom download<span class="chevron" aria-hidden="true"></span></summary>
+                    <div class="settings">
+                    <button class="btn" id="check" type="button">Check available formats</button>
                 <div class="field">
-                    <span class="field-label">what</span>
+                    <span class="field-label">Output</span>
                     <div class="chips">
                         <label class="chip"
                             ><input
@@ -512,14 +505,20 @@
                 <button class="btn btn-accent go" id="go" type="button">
                     grab it
                 </button>
+                    </div>
+                </details>
             </section>
 
-            <section class="section" id="queue-wrap" hidden>
-                <p class="section-label">queue</p>
+            <section id="queue-wrap" aria-labelledby="queue-heading">
+                <div class="queue-head"><h2 id="queue-heading">Queue</h2><output id="queue-count" aria-label="Queued downloads">0</output></div>
                 <div id="queue"></div>
+                <div id="queue-empty">
+                    <strong>No queued downloads</strong>
+                    <p>Custom downloads appear here. Quick MP4 files go to your browser's downloads.</p>
+                </div>
             </section>
-
-            <footer class="foot mono faint" id="foot"></footer>
+            </div>
+            <footer class="foot"><span>aitji / local</span><span id="foot"></span></footer>
         </main>
         <script src="/app.js"></script>
     </body>

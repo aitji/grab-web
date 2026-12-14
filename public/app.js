@@ -80,7 +80,8 @@
         pl: $('#playlist'),
         plText: $('#pl-text'),
         queue: $('#queue'),
-        queueWrap: $('#queue-wrap'),
+        queueCount: $('#queue-count'),
+        queueEmpty: $('#queue-empty'),
         foot: $('#foot'),
     }
     const val = (n) => {
@@ -94,7 +95,6 @@
         peekInfo = null,
         checkedUrl = '',
         checkSeq = 0,
-        loadTimer = 0,
         langList = []
 
     const toSec = (s) => {
@@ -558,15 +558,7 @@
     function showPeek(p) {
         peekInfo = p
         updateName()
-        const t0 = Date.now()
-        const load = h('div', { class: 'pv-load' }, 'loading formats...')
-        clearInterval(loadTimer)
-        loadTimer = setInterval(() => {
-            load.textContent =
-                'loading formats... ' +
-                Math.round((Date.now() - t0) / 1000) +
-                's'
-        }, 1000)
+        el.preview.hidden = false
         el.preview.replaceChildren(
             p.thumbnail
                 ? h('img', {
@@ -581,7 +573,6 @@
                 { style: 'min-width:0' },
                 h('div', { class: 'pv-title' }, p.title || 'untitled'),
                 h('div', { class: 'pv-sub' }, p.uploader || ''),
-                load,
             ),
         )
     }
@@ -595,7 +586,6 @@
         info = null
         peekInfo = null
         const seq = ++checkSeq
-        clearInterval(loadTimer)
         el.preview.hidden = false
         el.preview.replaceChildren(
             h('div', { class: 'thumb skeleton-line' }),
@@ -607,11 +597,6 @@
             ),
         )
         el.check.disabled = true
-        post('/api/peek', { url })
-            .then((p) => {
-                if (seq === checkSeq && !info && p && p.title) showPeek(p)
-            })
-            .catch(() => {})
         try {
             const r = await post('/api/info', { url, playlist: el.pl.checked })
             if (seq !== checkSeq) return
@@ -623,7 +608,6 @@
             say(e.message)
         } finally {
             if (seq === checkSeq) {
-                clearInterval(loadTimer)
                 el.check.disabled = false
             }
         }
@@ -732,7 +716,8 @@
         )
         jobs.set(meta.id, J)
         el.queue.prepend(J.card)
-        el.queueWrap.hidden = false
+        el.queueCount.value = String(jobs.size)
+        el.queueEmpty.hidden = true
         saved()
         if (fresh)
             J.card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
@@ -747,7 +732,8 @@
         J.card.remove()
         jobs.delete(J.meta.id)
         saved()
-        el.queueWrap.hidden = jobs.size === 0
+        el.queueCount.value = String(jobs.size)
+        el.queueEmpty.hidden = jobs.size > 0
         reconnect()
     }
 
@@ -1181,29 +1167,62 @@
         }
     }
 
+    $('#quick').addEventListener('submit', (event) => {
+        if (!looksLikeUrl(el.url.value)) {
+            event.preventDefault()
+            say('Paste a video link to start.')
+            el.url.focus()
+        } else {
+            say('')
+        }
+    })
     el.check.addEventListener('click', checkLink)
     el.go.addEventListener('click', submit)
     el.url.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
             e.preventDefault()
-            checkLink()
+            if ($('#custom').open) checkLink()
+            else $('#quick').requestSubmit()
         }
     })
     el.url.addEventListener('paste', () =>
         setTimeout(() => {
-            if (looksLikeUrl(el.url.value)) checkLink()
+            const url = el.url.value.trim()
+            if (!looksLikeUrl(url) || checkedUrl === url) return
+            checkedUrl = url
+            const seq = ++checkSeq
+            post('/api/peek', { url })
+                .then((p) => {
+                    if (seq === checkSeq && p && p.title) showPeek(p)
+                })
+                .catch(() => {})
         }, 30),
     )
     el.url.addEventListener('input', () => {
-        if (el.url.value.trim() !== checkedUrl) {
+        if (!checkedUrl || el.url.value.trim() !== checkedUrl) {
             checkSeq++
-            clearInterval(loadTimer)
+            checkedUrl = ''
+            el.pl.checked = false
             el.check.disabled = false
             peekInfo = null
             buildLang([])
             info = null
             el.preview.hidden = true
-            el.plWrap.hidden = true
+            try {
+                const url = el.url.value.trim()
+                const link = new URL(
+                    /^https?:\/\//i.test(url) ? url : 'https://' + url,
+                )
+                const hasVideo =
+                    link.searchParams.has('v') ||
+                    (link.hostname === 'youtu.be' &&
+                        link.pathname.length > 1) ||
+                    /^\/(shorts|live|embed)\//.test(link.pathname)
+                el.plWrap.hidden = !link.searchParams.has('list') || !hasVideo
+            } catch {
+                el.plWrap.hidden = true
+            }
+            el.plText.textContent = 'grab the whole playlist'
             say('')
             buildRes(null)
             updateEst()

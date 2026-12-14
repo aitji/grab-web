@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
-	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -20,8 +19,6 @@ import (
 	"syscall"
 	"time"
 )
-
-func sha1sum(s string) []byte { h := sha1.Sum([]byte(s)); return h[:] }
 
 var (
 	sbAll   = []string{"sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "filler", "music_offtopic"}
@@ -505,16 +502,20 @@ func endJob(j *Job, status string) {
 	j.endedAt = time.Now()
 }
 
-func createJob(u *urlInfo, o *Opts) (string, bool) {
-	mu.Lock()
-	defer mu.Unlock()
-	live := 0
+func liveJobs() int {
+	live := len(quickCommands)
 	for _, j := range jobs {
 		if j.status == "queued" || j.status == "running" || j.status == "ready" {
 			live++
 		}
 	}
-	if live >= cfg.MaxLive {
+	return live
+}
+
+func createJob(u *urlInfo, o *Opts) (string, bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	if liveJobs() >= cfg.MaxLive {
 		return "", false
 	}
 	b := make([]byte, 12)
@@ -1107,36 +1108,14 @@ func rawFor(j *Job) string {
 	if j.playlist {
 		return ""
 	}
-	key := keyOf(j.url, false)
 	cm.Lock()
-	hit := infoCache[key]
-	fresh := hit != nil && hit.raw != "" && time.Since(hit.t) < cfg.InfoTTL
-	var f *flight
-	if !fresh {
-		f = flights[key]
-	}
-	cm.Unlock()
-	if !fresh {
-		if f == nil {
-			return ""
-		}
-		mu.Lock()
-		j.stage = "reading video page"
-		mu.Unlock()
-		<-f.done
-		if f.err != nil {
-			return ""
-		}
-		cm.Lock()
-		hit = infoCache[key]
-		cm.Unlock()
-	}
-	if hit == nil || hit.raw == "" {
+	defer cm.Unlock()
+	hit := infoCache[keyOf(j.url, false)]
+	if hit == nil || hit.raw == "" || time.Since(hit.t) >= cfg.InfoTTL {
 		return ""
 	}
 	dst := filepath.Join(j.dir, ".info.json")
-	b, err := os.ReadFile(hit.raw)
-	if err != nil || os.WriteFile(dst, b, 0o600) != nil {
+	if err := os.Link(hit.raw, dst); err != nil {
 		return ""
 	}
 	return dst

@@ -270,7 +270,7 @@ func info(u *urlInfo, playlist, cookies bool, client string) (*infoRes, error) {
 	v := shape(raw, u)
 	res := &infoRes{v: v}
 	if v["kind"] == "video" {
-		f := rawFile(keyOf(u.href, playlist))
+		f := filepath.Join(cfg.Work, "raw-"+filepath.Base(dir)+".json")
 		if os.WriteFile(f, out.buf.Bytes(), 0o600) == nil {
 			res.raw = f
 		}
@@ -307,10 +307,6 @@ func keyOf(href string, playlist bool) string {
 		return href + "|1"
 	}
 	return href + "|0"
-}
-
-func rawFile(key string) string {
-	return filepath.Join(cfg.Work, fmt.Sprintf("raw-%x.json", sha1sum(key)[:8]))
 }
 
 type cacheEntry struct {

@@ -317,6 +317,10 @@ func route(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 
+	case p == "/api/quick" && r.Method == "POST":
+		quickMP4(w, r)
+		return
+
 	case p == "/api/info" && r.Method == "POST":
 		b, err := readBody(r)
 		if err != nil {
@@ -790,6 +794,9 @@ func main() {
 	go func() {
 		<-sig
 		mu.Lock()
+		for cmd := range quickCommands {
+			killTree(cmd.Process, syscall.SIGTERM)
+		}
 		for _, j := range jobs {
 			killTree(j.proc, syscall.SIGTERM)
 		}

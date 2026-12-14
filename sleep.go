@@ -42,6 +42,9 @@ func busyNow() bool {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if len(quickCommands) > 0 {
+		return true
+	}
 	for _, j := range jobs {
 		if j.status == "queued" || j.status == "running" || j.status == "ready" || j.inflight > 0 {
 			return true
